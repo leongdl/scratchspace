@@ -37,9 +37,26 @@ Two things to know before quoting numbers from it:
   so that number sits near 1.0x and tells you nothing about scaling. Use wall
   time against thread count instead — see Scaling below.
 
-The grid dimensions are compile-time `const int`s at the top of
-`BlackScholes_main.cpp`, so resizing the sweep means editing them and rebuilding,
-not passing arguments.
+The upstream binaries' grid dimensions are compile-time `const int`s at the top of
+`BlackScholes_main.cpp`, so resizing *their* grid means editing them and
+rebuilding. They also print only timings — no prices, no greeks — so they cannot
+answer a question about the shape of a surface.
+
+**`bs_surface` is the way around both.** Built into this image from
+[`scripts/bs_surface.cpp`](scripts/bs_surface.cpp), it reuses the sample's own
+`BSM.hpp` over a grid whose bounds come from `argv`, and writes the values as CSV:
+
+```console
+docker run --rm -v "$PWD/out:/out" quant/aqf \
+    bs_surface_cpu --spot 100 --rate 0.02 --vol 0.25 --cp call \
+                   --moneyness 0.7:1.3:61 --maturity 0.02:2.0:48 --out /out/slice.csv
+```
+
+Columns: `moneyness,strike,maturity,vol,price,delta,gamma,vega,theta,vanna,volga`.
+It keeps the sample's point intact — the grid is evaluated with
+`std::for_each(std::execution::par_unseq, ...)`, so `bs_surface_cpu` and
+`bs_surface_gpu` come from one source, exactly like the upstream pair.
+[`job-template/`](job-template/) drives it as an OpenJD sweep.
 
 ## Technical details
 
@@ -217,17 +234,19 @@ embarrassingly parallel with no cross-option dependency, so any partition of the
 (volatility, maturity, moneyness) cube is a valid work segment and results
 concatenate with no reduction step.
 
-The practical obstacle is that the grid bounds are compile-time constants, so
-segmenting today means one rebuild per segment — and rebuilding a 20.8 GB image
-per sweep cell is not viable. Two ways out, in order of preference:
+`bs_surface` takes its grid bounds from `argv`, so this is pure fan-out: one
+container per segment, parameters on the command line, no rebuild.
+[`job-template/`](job-template/) implements exactly that as an OpenJD job — one
+task per volatility slice, then a dependent Plot step — and every axis is a job
+parameter, so scaling from a 3-slice local smoke test to a 76-slice cloud sweep is
+a parameter change:
 
-1. Promote `vol_start`, `money_start`, `t_start` and the three `n_*_steps` to
-   `argv` parameters (a small patch to `BlackScholes_main.cpp`). Then one image
-   serves every segment and the sweep is pure fan-out: one container per cell,
-   parameters on the command line.
-2. Keep the constants and pass them as build `ARG`s, rebuilding only the final
-   layer. Cheaper than a full rebuild but still per-segment work.
+```console
+VOL_PCT_RANGE=5-80:1 MONEYNESS=0.5:1.5:601 MATURITY=0.02:5.0:480 \
+    ./run-simulation.sh rust
+```
 
-Either way the image itself is the bottleneck to distribute — pull it once per
-host and cache it, since 20.8 GB per task launch will dominate any compute you
-are trying to measure.
+The image is the thing to worry about distributing, not the compute: pricing
+8,784 points takes about 27 ms, so a 33.9 GB pull per task launch would dominate
+the measurement by orders of magnitude. Pull once per host and cache it, and give
+each task enough slices to be worth the container start.

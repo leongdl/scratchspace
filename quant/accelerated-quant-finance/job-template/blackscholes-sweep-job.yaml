@@ -1,0 +1,423 @@
+# Black-Scholes price and greek surface sweep — Open Job Description 2023-09,
+# EXPR extension.
+#
+# Nothing in this template mentions docker. The commands below are written as if
+# they already run inside the quant/aqf container, and the WRAP_ACTIONS
+# environment in local-docker-wrap-env.yaml is what actually puts them there.
+#
+# THE SWEEP IS THE QUANT'S DIMENSIONS, not a machine metric. Each task prices a
+# full moneyness x maturity grid at one volatility, so the sweep covers the three
+# axes from the workload notes:
+#
+#   moneyness  K/S0   the x axis of every surface     (MoneynessRange)
+#   maturity   T      the y axis of every surface     (MaturityRange)
+#   volatility sigma  ONE TASK PER SLICE              (VolPctRange)
+#
+# and the outputs are values, not timings: price, delta, gamma, vega, theta,
+# vanna and volga at every grid point, from the sample's own BSM.hpp.
+#
+# This needs bs_surface, the small driver built into the image from
+# scripts/bs_surface.cpp. The upstream binaries (BlackScholes_cpu and friends) are
+# benchmarks -- fixed compile-time grid, timings only, no values -- so they cannot
+# answer a question about the shape of a surface. Compute time is still recorded
+# per slice and totalled, but it is a footnote rather than the point.
+#
+# TWO STEPS, wired with a dependency, following the shape of the
+# mujoco_sim_to_policy sample:
+#
+#   Price (N tasks, one per volatility)  ->  Plot (1 task)
+#   └─ writes results/<prefix>/vol-NN.csv    └─ concatenates them, draws the PNG
+#
+# The plot is a Step and not the job environment's onExit on purpose. As a step it
+# is observable (its own log, its own success/failure), retryable on its own, and
+# re-runnable without re-pricing -- `--step Plot` alone re-draws from CSVs already
+# on disk, which is what you want while iterating on a chart.
+#
+# Mapped onto the WRAP_ACTIONS hooks:
+#
+#   Surfaces     onEnter -> onWrapEnvEnter   make dirs, record provenance
+#   FreshResults onEnter -> onWrapEnvEnter   clear stale slices (Price only)
+#   Price        onRun   -> onWrapTaskRun    one volatility slice per task
+#   Plot         onRun   -> onWrapTaskRun    concatenate slices, draw the PNG
+#
+# Run it with run-simulation.sh. Manual equivalent:
+#
+#   openjd run blackscholes-sweep-job.yaml \
+#       --environment local-docker-wrap-env.yaml \
+#       --step Plot --run-dependencies \
+#       -p SessionsDir=<abs path to ./sessions> \
+#       -p SessionDir=/mnt/session \
+#       -p RunPrefix=local
+#
+specificationVersion: jobtemplate-2023-09
+
+# EXPR provides the `let` bindings. WRAP_ACTIONS is declared by the environment
+# template, not here — this job is deliberately unaware of it.
+extensions:
+- EXPR
+
+name: BlackScholesSurfaceSweep
+description: >-
+  Prices Black-Scholes call or put surfaces over a moneyness x maturity grid at
+  each of several volatilities, inside a container via WRAP_ACTIONS, then plots
+  the price, delta and gamma surfaces plus the swept volatility dimension.
+
+parameterDefinitions:
+# SessionDir is declared in BOTH this template and local-docker-wrap-env.yaml
+# with the same type and default. That is legal: the CLI merges job and
+# environment parameter definitions into one space, and same-named definitions
+# must agree on type. One -p therefore moves the bind-mount target and the paths
+# below together, so the two templates cannot drift apart.
+#
+# NOT {{ Session.WorkingDirectory }} / $OPENJD_SESSION_WORKING_DIR, though the
+# name invites it. OpenJD does provide those, but they are the wrong mechanism
+# for a sweep's artifacts, for three reasons:
+#
+#   1. It is documented as a temporary scratch directory for the duration of ONE
+#      Session, and it is removed afterwards.
+#   2. Steps get their OWN session on a farm, potentially on another host. Locally
+#      the CLI happens to run Price and Plot in a single session, so this would
+#      appear to work and then break on scale-out -- the worst failure mode. A
+#      shared directory that outlives a session is what the dependency needs, and
+#      on a farm that is job attachments or shared storage (the
+#      mujoco_sim_to_policy sample uses a PATH parameter with dataFlow INOUT for
+#      exactly this).
+#   3. Its value is a HOST path. These actions run inside a container, where that
+#      path does not resolve, and the wrap environment neither forwards the
+#      variable nor applies path mapping -- verified: inside the container
+#      $OPENJD_SESSION_WORKING_DIR is unset.
+#
+# The session working directory is still the right place for per-task scratch,
+# which is why actions get it as their CWD. It is just not where results live.
+- name: SessionDir
+  type: STRING
+  default: /mnt/session
+  description: >-
+    Root of the shared session tree AS SEEN INSIDE THE CONTAINER. Holds
+    ResultsSubdir and OutputSubdir. The host directory behind it is the wrap
+    environment's HostSessionsDir.
+
+# In-container paths are STRING, not PATH, on purpose. PATH parameters are
+# resolved and validated against the *host* filesystem (and are subject to path
+# mapping), which would rewrite or reject a container-only path.
+- name: ResultsSubdir
+  type: STRING
+  default: results
+  description: Where per-task slice CSVs are written, relative to SessionDir.
+
+- name: OutputSubdir
+  type: STRING
+  default: output
+  description: Where the plot and the combined CSV are written, relative to SessionDir.
+
+- name: RunPrefix
+  type: STRING
+  default: local
+  description: Names the results subdirectory and the output files, so separate runs do not overwrite each other.
+
+# ---------------------------------------------------------------- the sweep --
+# THE SWEPT DIMENSION: volatility, as whole percent. INT rather than FLOAT because
+# an integer range expression accepts ranges and steps -- "10-80:5" is fifteen
+# slices -- while a float task parameter takes only an explicit list. The task
+# divides by 100.
+#
+# Deliberately small by default: three slices is a local smoke test. Scaling up in
+# the cloud is a parameter change, not a template change:
+#   -p VolPctRange=5-80:1        (76 slices)
+- name: VolPctRange
+  type: STRING
+  default: 15,25,40
+  description: >-
+    Volatilities to price, in whole percent, as an OpenJD integer range
+    expression: a comma-separated list of values and x-y[:step] ranges, e.g.
+    "15,25,40", "10-80:5". One task per value.
+
+# ------------------------------------------------------- the grid per slice --
+# min:max:steps, passed straight through to bs_surface. Both are the surface axes,
+# so raising the step counts is how a cloud run gets a smooth surface rather than
+# a coarse one: 61x48 is 2,928 points per slice; 601x480 is 288,480.
+- name: MoneynessRange
+  type: STRING
+  default: 0.7:1.3:61
+  description: >-
+    Moneyness K/S0 axis as min:max:steps. 0.7:1.3:61 walks 30% in- to 30%
+    out-of-the-money in 1% steps.
+
+- name: MaturityRange
+  type: STRING
+  default: 0.02:2.0:48
+  description: >-
+    Maturity axis in years as min:max:steps. 0.02:2.0:48 is about one week out to
+    two years.
+
+- name: Spot
+  type: FLOAT
+  default: 100.0
+  minValue: 0.01
+  description: Spot price S0. Strikes are moneyness x Spot.
+
+- name: Rate
+  type: FLOAT
+  default: 0.02
+  description: Risk-free rate, continuously compounded.
+
+- name: OptionType
+  type: STRING
+  default: call
+  allowedValues:
+  - call
+  - put
+  description: Which side to price. Greeks are reported for the same side.
+
+- name: Binary
+  type: STRING
+  default: bs_surface_cpu
+  allowedValues:
+  - bs_surface_cpu
+  - bs_surface_gpu
+  description: >-
+    Which build of the surface driver to run. Both come from one source; _cpu is
+    -stdpar=multicore and _gpu is -stdpar=gpu. _gpu needs --gpus on the container,
+    which this local wrap environment does not pass.
+
+- name: PlotVolPct
+  type: STRING
+  default: ""
+  description: >-
+    Which volatility slice the three surfaces are drawn for, in whole percent.
+    Empty means the middle slice of the sweep. The fourth panel always shows every
+    slice.
+
+- name: PlotTitle
+  type: STRING
+  default: Black-Scholes price and greek surfaces
+  description: Title drawn on the plot.
+
+# Directories and provenance are shared by every step, so they are set up once
+# when the environment is entered. Because this environment sits inside the wrap
+# environment, its onEnter is itself intercepted and runs in the container — which
+# is the only reason nvc++ and the binaries are found at all.
+#
+# Deliberately idempotent, and deliberately NOT deleting anything: this runs again
+# before the Plot step, and clearing results here would delete the slices Price
+# just wrote. That is what the Price-scoped stepEnvironment below is for.
+jobEnvironments:
+- name: Surfaces
+  script:
+    let:
+    - results_dir = Param.SessionDir + '/' + Param.ResultsSubdir + '/' + Param.RunPrefix
+    - output_dir = Param.SessionDir + '/' + Param.OutputSubdir
+    actions:
+      onEnter:
+        command: bash
+        args:
+        - -c
+        - |
+          set -euo pipefail
+
+          mkdir -p "{{ results_dir }}" "{{ output_dir }}"
+
+          # Provenance next to the numbers: a surface is only reproducible if the
+          # model inputs and the build that produced it are recorded with it.
+          {
+              echo "sdk         $(nvc++ --version 2>&1 | grep -oE '2[0-9]\.[0-9]+' | head -1)"
+              echo "driver      {{ Param.Binary }}"
+              echo "option      {{ Param.OptionType }}"
+              echo "spot        {{ Param.Spot }}"
+              echo "rate        {{ Param.Rate }}"
+              echo "moneyness   {{ Param.MoneynessRange }}"
+              echo "maturity    {{ Param.MaturityRange }}"
+              echo "vol pct     {{ Param.VolPctRange }}"
+              echo "nproc       $(nproc)"
+              echo "date        $(date -Is)"
+          } > "{{ output_dir }}/{{ Param.RunPrefix }}-env.txt"
+          cat "{{ output_dir }}/{{ Param.RunPrefix }}-env.txt"
+
+steps:
+- name: Price
+  # One step-level binding, used by the stepEnvironment and by the script below.
+  # Per the EXPR spec a <StepTemplate>.let is in scope for stepEnvironments,
+  # parameterSpace and script, including a nested script-level let.
+  #
+  # This needs a current implementation: openjd-rs resolves it correctly inside a
+  # WRAP_ACTIONS hook; openjd-cli 0.7.5 does not, and fails the task with
+  # "Undefined variable: 'results_dir'". See the README.
+  let:
+  - results_dir = Param.SessionDir + '/' + Param.ResultsSubdir + '/' + Param.RunPrefix
+
+  # Scoped to this step so it does NOT run before Plot. Clearing stale slices has
+  # to happen once before the tasks and never after them: a rerun with a narrower
+  # VolPctRange would otherwise leave a wider run's slices behind, and the plot
+  # would show volatilities this run never priced.
+  stepEnvironments:
+  - name: FreshResults
+    script:
+      actions:
+        onEnter:
+          command: bash
+          args:
+          - -c
+          - |
+            set -euo pipefail
+            mkdir -p "{{ results_dir }}"
+            rm -f "{{ results_dir }}"/vol-*.csv "{{ results_dir }}"/vol-*.timing
+            echo "cleared stale slices in {{ results_dir }}"
+
+  parameterSpace:
+    # One task per volatility. The range expression comes from a job parameter, so
+    # widening the sweep never means editing this template.
+    taskParameterDefinitions:
+    - name: VolPct
+      type: INT
+      range: "{{ Param.VolPctRange }}"
+  script:
+    # Task.Param.* is only visible to a script-level `let`, so the per-slice paths
+    # are derived here from the step-level results_dir. Binding names must be
+    # lowercase per the EXPR spec.
+    let:
+    - slice_csv = results_dir + '/vol-' + string(Task.Param.VolPct) + '.csv'
+    - slice_timing = results_dir + '/vol-' + string(Task.Param.VolPct) + '.timing'
+    actions:
+      onRun:
+        # This is the in-container invocation. The wrap hook receives it as
+        # WrappedAction.Command / WrappedAction.Args and forwards it verbatim.
+        command: bash
+        args:
+        - -c
+        - |
+          set -euo pipefail
+
+          vol_pct="{{ Task.Param.VolPct }}"
+          mkdir -p "{{ results_dir }}"
+
+          # The task parameter is an integer percent; the model wants a decimal.
+          # awk rather than bash arithmetic, which is integer-only.
+          vol="$(awk -v p="$vol_pct" 'BEGIN { printf "%.4f", p / 100 }')"
+
+          echo "=== {{ Param.Binary }}: sigma = ${vol_pct}% ({{ Param.OptionType }}), " \
+               "moneyness {{ Param.MoneynessRange }}, maturity {{ Param.MaturityRange }} ==="
+
+          # bs_surface parallelises the grid with std::for_each(par_unseq), so it
+          # already uses every core. No thread pinning here: unlike a timing
+          # sweep, the numbers this produces do not depend on scheduling.
+          summary="$({{ Param.Binary }} \
+              --spot {{ Param.Spot }} \
+              --rate {{ Param.Rate }} \
+              --vol "$vol" \
+              --cp {{ Param.OptionType }} \
+              --moneyness "{{ Param.MoneynessRange }}" \
+              --maturity "{{ Param.MaturityRange }}" \
+              --out "{{ slice_csv }}")"
+
+          echo "$summary"
+
+          # Keep the driver's own summary line for the Plot step to total, and as
+          # the per-slice record of what was computed.
+          echo "$summary" > "{{ slice_timing }}"
+
+          # A written file is not a correct file. Check the row count matches the
+          # grid the parameters asked for, so a truncated write or a mis-parsed
+          # axis fails here rather than silently plotting a hole in the surface.
+          want_m="$(echo "{{ Param.MoneynessRange }}" | awk -F: '{print $3}')"
+          want_t="$(echo "{{ Param.MaturityRange }}" | awk -F: '{print $3}')"
+          want=$(( want_m * want_t + 1 ))
+          got="$(wc -l < "{{ slice_csv }}")"
+          if [ "$got" -ne "$want" ]; then
+              echo "slice has $got lines, expected $want (${want_m}x${want_t} grid + header)" >&2
+              exit 1
+          fi
+
+          # Sanity check the finance, not just the plumbing: along a fixed
+          # maturity, a call's delta must fall as the strike rises (and a put's
+          # must rise). A break means the grid was mis-indexed.
+          #
+          # The rows are sorted first, because bs_surface emits them
+          # moneyness-major -- consecutive lines share a moneyness and step
+          # through maturity, so comparing neighbours in file order would compare
+          # unrelated points. sort by maturity then moneyness groups each curve.
+          tail -n +2 "{{ slice_csv }}" \
+            | sort -t, -k3,3g -k1,1g \
+            | awk -F, -v cp="{{ Param.OptionType }}" '
+                $3 != cur { cur = $3; prev = ""; }
+                {
+                    if (prev != "") {
+                        if (cp == "call" && $6 > prev + 1e-9) bad++
+                        if (cp == "put"  && $6 < prev - 1e-9) bad++
+                    }
+                    prev = $6
+                }
+                END {
+                    if (bad > 0) {
+                        printf "delta is not monotonic in strike (%d breaks)\n", bad > "/dev/stderr"
+                        exit 1
+                    }
+                }'
+
+          echo "wrote {{ slice_csv }} ($got lines)"
+
+- name: Plot
+  # One task, and it cannot start until every Price task has written its slice.
+  # This is also what makes the graph re-drawable on its own: `--step Plot`
+  # without --run-dependencies re-reads the slices already on disk.
+  dependencies:
+  - dependsOn: Price
+  let:
+  - results_dir = Param.SessionDir + '/' + Param.ResultsSubdir + '/' + Param.RunPrefix
+  - surfaces_csv = Param.SessionDir + '/' + Param.OutputSubdir + '/' + Param.RunPrefix + '-surfaces.csv'
+  - plot_png = Param.SessionDir + '/' + Param.OutputSubdir + '/' + Param.RunPrefix + '-surfaces.png'
+  - summary_txt = Param.SessionDir + '/' + Param.OutputSubdir + '/' + Param.RunPrefix + '-summary.txt'
+  script:
+    actions:
+      onRun:
+        command: bash
+        args:
+        - -c
+        - |
+          set -euo pipefail
+          shopt -s nullglob
+
+          slices=("{{ results_dir }}"/vol-*.csv)
+          if [ "${#slices[@]}" -eq 0 ]; then
+              echo "no slices in {{ results_dir }} - run the Price step first" >&2
+              exit 1
+          fi
+
+          # Header from the first slice, then every slice's body. The plotter
+          # groups by the vol column, so slice order does not matter.
+          {
+              head -1 "${slices[0]}"
+              for slice in "${slices[@]}"; do
+                  tail -n +2 "$slice"
+              done
+          } > "{{ surfaces_csv }}"
+
+          rows=$(( $(wc -l < "{{ surfaces_csv }}") - 1 ))
+          echo "combined ${#slices[@]} slice(s), $rows grid points -> {{ surfaces_csv }}"
+
+          # Total the per-slice compute time. This is the only place the
+          # performance story appears: it is a footnote to the surfaces, not the
+          # subject of the plot.
+          total_ms="$(cat "{{ results_dir }}"/vol-*.timing 2>/dev/null \
+              | grep -oE 'msec=[0-9.]+' | cut -d= -f2 \
+              | awk '{ sum += $1 } END { printf "%.1f", sum }')"
+          echo "total pricing time across slices: ${total_ms:-0} ms"
+
+          # Only pass --vol-slice when the parameter is set; empty means let the
+          # plotter pick the middle slice.
+          vol_arg=""
+          if [ -n "{{ Param.PlotVolPct }}" ]; then
+              vol_arg="$(awk -v p="{{ Param.PlotVolPct }}" 'BEGIN { printf "%.4f", p / 100 }')"
+          fi
+
+          # One plot over every slice is the whole reason this is a sweep, and it
+          # is only possible here: a Price task can only see its own volatility.
+          if [ -n "$vol_arg" ]; then
+              aqf-plot "{{ surfaces_csv }}" "{{ plot_png }}" \
+                  --title "{{ Param.PlotTitle }}" --vol-slice "$vol_arg" | tee "{{ summary_txt }}"
+          else
+              aqf-plot "{{ surfaces_csv }}" "{{ plot_png }}" \
+                  --title "{{ Param.PlotTitle }}" | tee "{{ summary_txt }}"
+          fi
+
+          echo "total pricing time across slices: ${total_ms:-0} ms" >> "{{ summary_txt }}"
+          echo "wrote {{ plot_png }}"

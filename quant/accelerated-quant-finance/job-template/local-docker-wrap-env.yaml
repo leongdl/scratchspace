@@ -1,0 +1,173 @@
+# Container wrap environment for LOCAL runs — WRAP_ACTIONS + EXPR.
+#
+# "local" as in this workstation: it shells out to the docker CLI on the machine
+# running openjd, and bind mounts a host directory. It is applied ad hoc with
+# `openjd run --environment ...` (see run-simulation.sh). On a render farm the
+# same WRAP_ACTIONS hooks would normally arrive as a queue environment managed by
+# the farm rather than from a file next to the job.
+#
+# This is the piece that puts the job inside a container. WRAP_ACTIONS lets an
+# environment replace the lifecycle actions of everything inside it: each hook
+# below runs *instead of* the action it wraps, receiving the original action
+# through the WrappedAction.* variables, and re-runs it inside quant/aqf with the
+# host session directory bind mounted so the CSVs and the PNG land on the host.
+#
+# All three hooks must be defined together — WRAP_ACTIONS is all-or-nothing — and
+# only one environment in a session may define them.
+#
+# Modelled on the OpenFOAM sample's wrap environment
+# (deadline-cloud-samples/containers/openfoam/templates/). Two differences, both
+# forced by this image:
+#
+#   * `bash` and `-c` are spelled out as argv entries before the composed string.
+#     The OpenFOAM image's ENTRYPOINT is `bash -lc`, so the string alone is
+#     enough there; the nvhpc base image's entrypoint just execs its argv, so the
+#     shell has to be named. `-c` and not `-lc` on purpose: a login shell re-runs
+#     /etc/profile, which can rewrite PATH — and PATH is where /work (the
+#     binaries) and the nvhpc runtime libraries live.
+#   * No --cap-add. The binaries are ordinary OpenMP processes.
+#
+# `command: docker` with separate argv entries matters and is not a style choice.
+# Composing the whole `docker run ...` line into one string and handing it to a
+# host-side `bash -c` puts an extra shell between repr_sh() and the container,
+# and that shell mangles the quoting: the forwarded script arrives with literal
+# backslash-quote sequences and dies with "unexpected EOF while looking for
+# matching `''". Keeping docker as the command means openjd execs it directly and
+# the composed string reaches the container as exactly one argument.
+specificationVersion: environment-2023-09
+
+extensions:
+- WRAP_ACTIONS
+- EXPR
+
+parameterDefinitions:
+# The host directory to bind mount. PATH (not STRING) so a relative default
+# resolves against this template's directory, giving ./sessions without anyone
+# hardcoding an absolute path. run-simulation.sh passes an absolute path anyway.
+- name: HostSessionsDir
+  type: PATH
+  default: sessions
+  description: Host directory exposed to the container; holds results/, output/ and the session working dirs.
+
+# Also declared in blackscholes-sweep-job.yaml with the same type and default, so
+# one -p moves the mount target and the job's in-container paths together.
+- name: SessionDir
+  type: STRING
+  default: /mnt/session
+  description: Mount point for HostSessionsDir inside the container.
+
+- name: Image
+  type: STRING
+  default: quant/aqf
+  description: Container image holding the built accelerated-quant-finance binaries.
+
+- name: Platform
+  type: STRING
+  default: linux/amd64
+  description: >-
+    The nvhpc base image is amd64 only, so this image cannot run on Graviton.
+
+- name: DockerUser
+  type: STRING
+  default: "0:0"
+  description: >-
+    Passed to docker --user, as UID:GID. run-simulation.sh defaults this to the
+    invoking user so the CSVs and PNG are not left root-owned on the host.
+
+environment:
+  name: AqfDocker
+  script:
+    let:
+    - mount_spec = string(Param.HostSessionsDir) + ':' + Param.SessionDir
+
+    actions:
+      # onEnter and onExit belong to the wrapping environment itself, and a wrap
+      # environment's own lifecycle is never intercepted by its own hooks — so
+      # these two run on the HOST, not in a container. onEnter is a fail-fast
+      # check: without it a missing image surfaces once per task as a confusing
+      # docker error instead of once, up front.
+      onEnter:
+        command: bash
+        args:
+        - -c
+        - >-
+          if docker image inspect {{ repr_sh(Param.Image) }} >/dev/null 2>&1;
+          then echo "wrap-env: image {{ Param.Image }} present, mounting {{ mount_spec }}";
+          else echo "wrap-env: image {{ Param.Image }} not found - build it first: docker build -t {{ Param.Image }} .." >&2; exit 1;
+          fi
+
+      # Replaces the onEnter of every environment inside this one — here the
+      # job's Sweep environment, which records provenance and clears old rows.
+      onWrapEnvEnter:
+        command: docker
+        args:
+        - run
+        - --rm
+        - --platform
+        - "{{ Param.Platform }}"
+        - --user
+        - "{{ Param.DockerUser }}"
+        # A uid with no /etc/passwd entry gets HOME=/ from docker, which is not
+        # writable; matplotlib's config dir and anything else that writes to $HOME
+        # would fail. MPLCONFIGDIR is already set in the image.
+        - -e
+        - HOME=/tmp
+        - -v
+        - "{{ mount_spec }}"
+        - "{{ Param.Image }}"
+        - bash
+        - -c
+        # repr_sh() shell-quotes the forwarded command and args so a multi-line
+        # script reaches the container's bash verbatim rather than being reparsed.
+        # The `env` prefix applies any session-defined variables inside the
+        # container; with none defined the list is empty and env is a passthrough.
+        - "env {{ repr_sh(WrappedAction.Environment) }} {{ repr_sh(WrappedAction.Command) }} {{ repr_sh(WrappedAction.Args) }}"
+
+      # Replaces the onRun of every task — this is the hook that runs one
+      # thread-count point of the sweep.
+      onWrapTaskRun:
+        command: docker
+        args:
+        - run
+        - --rm
+        - --platform
+        - "{{ Param.Platform }}"
+        - --user
+        - "{{ Param.DockerUser }}"
+        - -e
+        - HOME=/tmp
+        - -v
+        - "{{ mount_spec }}"
+        - "{{ Param.Image }}"
+        - bash
+        - -c
+        - "env {{ repr_sh(WrappedAction.Environment) }} {{ repr_sh(WrappedAction.Command) }} {{ repr_sh(WrappedAction.Args) }}"
+
+      # Replaces the onExit of every environment inside this one — here the
+      # aggregation and the plot, which can only happen once every task has
+      # written its row.
+      onWrapEnvExit:
+        command: docker
+        args:
+        - run
+        - --rm
+        - --platform
+        - "{{ Param.Platform }}"
+        - --user
+        - "{{ Param.DockerUser }}"
+        - -e
+        - HOME=/tmp
+        - -v
+        - "{{ mount_spec }}"
+        - "{{ Param.Image }}"
+        - bash
+        - -c
+        - "env {{ repr_sh(WrappedAction.Environment) }} {{ repr_sh(WrappedAction.Command) }} {{ repr_sh(WrappedAction.Args) }}"
+
+      onExit:
+        command: bash
+        args:
+        - -c
+        # Quoted as a YAML string: an unquoted scalar containing ": " would parse
+        # as a mapping, not a command.
+        - 'echo "wrap-env: done"'

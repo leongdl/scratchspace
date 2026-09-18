@@ -1,0 +1,3 @@
+# Session working directories, measured CSVs, plots and logs — all reproducible
+# by re-running ./run-simulation.sh.
+sessions/
