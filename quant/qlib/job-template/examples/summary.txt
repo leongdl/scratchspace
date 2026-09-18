@@ -1,0 +1,29 @@
+[plot] 18 sweep point(s): max_depth=[4, 6, 8] x topk=[20, 35, 50], n_drop=[5, 10]
+[plot] movie: one frame per n_drop value (2 frames)
+[plot] 2 distinct frame(s) held 1.25s each -> 30 frames at 12 fps
+
+ max_depth   topk  n_drop       IC   RankIC       IR    return     maxDD
+         4     20      10   0.0572   0.0593    0.487     5.25%   -14.46%
+         4     20       5   0.0572   0.0593    0.673     7.26%   -15.14%
+         4     35      10   0.0572   0.0593    1.345    12.22%    -7.48%
+         4     35       5   0.0572   0.0593    1.571    13.79%    -7.52%
+         4     50      10   0.0572   0.0593    1.660    13.56%    -6.67%
+         4     50       5   0.0572   0.0593    1.626    12.52%    -6.31%
+         6     20      10   0.0597   0.0601    0.422     4.54%   -13.49%
+         6     20       5   0.0597   0.0601    0.725     7.92%   -13.79%
+         6     35      10   0.0597   0.0601    1.394    12.30%    -5.67%
+         6     35       5   0.0597   0.0601    1.522    13.01%    -6.04%
+         6     50      10   0.0597   0.0601    1.376    10.84%    -6.25%
+         6     50       5   0.0597   0.0601    1.740    13.16%    -5.42%
+         8     20      10   0.0563   0.0571    0.526     5.57%   -14.26%
+         8     20       5   0.0563   0.0571    0.617     6.46%   -13.30%
+         8     35      10   0.0563   0.0571    1.200    10.55%    -8.38%
+         8     35       5   0.0563   0.0571    1.347    11.12%    -7.27%
+         8     50      10   0.0563   0.0571    1.237     9.84%    -7.84%
+         8     50       5   0.0563   0.0571    1.369    10.19%    -7.16%
+
+wrote /mnt/session/output/rust-ir-heatmap.png
+wrote /mnt/session/output/rust-metrics-grid.png
+wrote /mnt/session/output/rust-return-curves.png
+wrote /mnt/session/output/rust-risk-return.png
+wrote /mnt/session/output/rust-surface.mp4

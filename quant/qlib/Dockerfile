@@ -45,10 +45,20 @@ WORKDIR /qlib
 RUN git clone --filter=blob:none https://github.com/microsoft/qlib.git . && \
     git checkout "$QLIB_REF"
 
-# conda activate, not just PATH: a login shell re-runs conda init from .bashrc,
-# which prepends the base env and shadows qlib_env. Without this line
-# `docker run ... bash -lc "..."` silently gets a python with no qlib in it.
-RUN echo "conda activate qlib_env" >> ~/.bashrc
+# conda activate, not just PATH: a login shell re-runs conda init, which prepends
+# the base env and shadows qlib_env. Without this `docker run ... bash -lc "..."`
+# silently gets a python with no qlib in it.
+#
+# In /etc/profile.d as well as root's .bashrc, because ~/.bashrc only helps the
+# user who owns it. Tasks run as `docker --user <uid>` with HOME=/tmp, where no
+# .bashrc exists, and a login shell then loses PATH entirely -- the symptom is a
+# bare "python: command not found".
+RUN echo "conda activate qlib_env" >> ~/.bashrc && \
+    printf '%s\n' \
+        '# Put the qlib conda environment on any login shell, for any user.' \
+        '. /opt/conda/etc/profile.d/conda.sh' \
+        'conda activate qlib_env' \
+        > /etc/profile.d/qlib-env.sh
 
 # One pip invocation, deliberately: split across two, the second one's resolver
 # quietly upgraded the numpy pinned by the first. numpy must stay <2 (qlib's own
@@ -73,6 +83,25 @@ RUN python -m pip install --no-cache-dir --upgrade pip && \
         "torch==2.4.1+cpu"
 
 RUN python -m pip install --no-cache-dir .
+
+# --- sweep driver and plotting ------------------------------------------------
+# ffmpeg is for stitching the sweep's plot frames into a movie; it is not a qlib
+# dependency. From apt rather than conda to keep the solver out of it.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ffmpeg && \
+    rm -rf /var/lib/apt/lists/*
+
+# One sweep point per invocation, and the plotter that turns the points into
+# images plus the movie. Kept as scripts in the image (not OpenJD embeddedFiles)
+# because an embedded file materialises at a host path the container cannot see.
+COPY scripts/qlib_sweep.py /usr/local/bin/qlib-sweep
+COPY scripts/qlib_plot.py /usr/local/bin/qlib-plot
+RUN chmod +x /usr/local/bin/qlib-sweep /usr/local/bin/qlib-plot
+
+# Agg needs a writable config dir, and tasks run as a uid with no home. Created
+# world-writable because the build runs as root.
+ENV MPLCONFIGDIR=/tmp/matplotlib
+RUN mkdir -p /tmp/matplotlib && chmod 1777 /tmp/matplotlib
 
 RUN if [ -n "$QLIB_DATA_REGION" ]; then \
         python scripts/get_data.py qlib_data \

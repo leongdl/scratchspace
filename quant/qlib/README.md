@@ -72,16 +72,34 @@ environment on Python 3.10.21. Upstream uses Python 3.8; this uses 3.10 because
 | torch | 2.4.1+cpu | model-complexity axis (LSTM layers) |
 
 Plus cython, tables, statsmodels, matplotlib, cvxpy, pybind11, and the mlflow /
-jupyter stack that qlib pulls in for experiment tracking.
+jupyter stack that qlib pulls in for experiment tracking. Also `ffmpeg`, for
+stitching sweep frames into a movie, and two tools of our own:
 
-Two build details worth preserving if you edit the Dockerfile:
+| tool | what it does |
+|---|---|
+| `qlib-sweep` | runs ONE sweep point through qlib's API and writes its metrics as JSON plus its daily backtest series as CSV |
+| `qlib-plot` | turns a directory of those points into heatmaps, return curves, a risk/return scatter and an MP4 |
 
-- `conda activate qlib_env` is appended to `~/.bashrc` and that line is
-  load-bearing. `ENV PATH` alone is not enough: a login shell re-runs conda init,
-  prepends the base environment, and `docker run ... bash -lc "python ..."` then
-  gets a python with no qlib in it.
+[`job-template/`](job-template/) drives them as an OpenJD sweep:
+Prepare → Train (one task per configuration) → Plot.
+
+Four build details worth preserving if you edit the Dockerfile:
+
+- `conda activate qlib_env` goes in **`/etc/profile.d/qlib-env.sh`** as well as
+  root's `~/.bashrc`. `ENV PATH` alone is not enough, because a login shell
+  re-runs conda init and prepends the base environment. And `~/.bashrc` alone is
+  not enough either: tasks run as `docker --user <uid>` with `HOME=/tmp`, where no
+  `.bashrc` exists, and a login shell then loses `PATH` entirely — the symptom is a
+  bare `python: command not found`.
 - All pip packages install in **one** invocation. Split across two, the second
   resolver silently upgraded the numpy the first one pinned.
+- **Do not run python from `/qlib`.** That is the image's WORKDIR and the source
+  checkout, and it shadows the installed package: `/qlib/qlib` has no compiled
+  Cython extensions, so `import qlib` there fails with `No module named
+  'qlib.data._libs.rolling'`. `qrun` is unaffected (a console script does not put
+  the CWD on `sys.path`) which makes this easy to miss.
+- `MPLCONFIGDIR` is created world-writable, because the build runs as root and
+  tasks do not.
 
 ## Build and run
 

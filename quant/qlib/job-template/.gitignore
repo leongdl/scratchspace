@@ -1,0 +1,3 @@
+# Session working directories, the fetched dataset, per-point metrics, images and
+# logs — all reproducible by re-running ./run-simulation.sh.
+sessions/

@@ -1,0 +1,436 @@
+# qlib LightGBM Alpha158 parameter sweep — Open Job Description 2023-09, EXPR.
+#
+# Nothing in this template mentions docker. The commands below are written as if
+# they already run inside the quant/qlib container, and the WRAP_ACTIONS
+# environment in local-docker-wrap-env.yaml is what actually puts them there.
+#
+# THREE STEPS, wired with dependencies, following the mujoco_sim_to_policy shape:
+#
+#   Prepare (1 task)  ->  Train (N tasks)      ->  Plot (1 task)
+#   fetch the dataset     one point per config      images + movie
+#   into data/            into results/             into output/
+#
+# Each step is separately observable, retryable and re-runnable: `--step Plot`
+# alone re-draws from metrics already on disk, and `--step Train` re-trains without
+# re-downloading. That is the argument for steps over an environment's onExit.
+#
+# THE SWEEP IS THE QUANT'S DIMENSIONS. Three axes, each a job parameter, forming a
+# cartesian product of tasks:
+#
+#   max_depth  model complexity   -- how much structure the signal model can fit
+#   topk       portfolio breadth  -- how many names the strategy holds
+#   n_drop     turnover           -- names swapped per rebalance, so trading cost
+#
+# and the outputs are the metrics a quant reads: IC and Rank IC for signal quality,
+# then annualized excess return, information ratio and max drawdown both gross and
+# net of transaction cost.
+specificationVersion: jobtemplate-2023-09
+
+# EXPR provides the `let` bindings. WRAP_ACTIONS is declared by the environment
+# template, not here — this job is deliberately unaware of it.
+extensions:
+- EXPR
+
+name: QlibAlpha158Sweep
+description: >-
+  Trains a LightGBM Alpha158 signal on qlib and backtests it across a grid of
+  model-complexity, portfolio-breadth and turnover settings, then plots the metric
+  surfaces and stitches a movie.
+
+parameterDefinitions:
+# SessionDir is declared in BOTH this template and local-docker-wrap-env.yaml with
+# the same type and default. That is legal: the CLI merges job and environment
+# parameter definitions into one space, and same-named definitions must agree on
+# type. One -p therefore moves the bind-mount target and the paths below together.
+#
+# NOT {{ Session.WorkingDirectory }} / $OPENJD_SESSION_WORKING_DIR: that is
+# documented as temporary per-Session scratch, each step gets its own session on a
+# farm (so Plot would not see Train's metrics), and its value is a host path that
+# does not resolve inside the container.
+- name: SessionDir
+  type: STRING
+  default: /mnt/session
+  description: >-
+    Root of the shared session tree AS SEEN INSIDE THE CONTAINER, and the CWD for
+    every action. The host directory behind it is the wrap environment's
+    HostSessionsDir.
+
+# In-container paths are STRING, not PATH, on purpose. PATH parameters are resolved
+# and validated against the *host* filesystem (and are subject to path mapping),
+# which would rewrite or reject a container-only path.
+- name: DataSubdir
+  type: STRING
+  default: data
+  description: Where the qlib dataset is extracted, relative to SessionDir. Shared by every task.
+
+- name: ResultsSubdir
+  type: STRING
+  default: results
+  description: Where per-point metrics and backtest series are written, relative to SessionDir.
+
+- name: OutputSubdir
+  type: STRING
+  default: output
+  description: Where the images and the movie are written, relative to SessionDir.
+
+- name: RunPrefix
+  type: STRING
+  default: local
+  description: Names the results subdirectory and the output files, so separate runs do not overwrite each other.
+
+# ------------------------------------------------------------- the sweep axes --
+# Integer range expressions, so "4,6,8" is three values and "3-10" is eight. The
+# task space is the cartesian product of all three, so widening one multiplies the
+# task count -- and each task is a full train plus backtest, about 40 seconds on the
+# short span below.
+#
+# Deliberately small by default: 3 x 3 x 1 = 9 points, roughly 6 minutes locally.
+# Scaling up in the cloud is a parameter change, not a template change:
+#   -p DepthRange=3-10 -p TopkRange=10-100:10 -p NDropRange=1,3,5,10
+- name: DepthRange
+  type: STRING
+  default: 4,6,8
+  description: >-
+    LightGBM max_depth values: model complexity. OpenJD integer range expression.
+
+- name: TopkRange
+  type: STRING
+  default: 10,30,50
+  description: >-
+    TopkDropoutStrategy topk values: how many names the portfolio holds.
+
+- name: NDropRange
+  type: STRING
+  default: "5"
+  description: >-
+    TopkDropoutStrategy n_drop values: names swapped per rebalance, i.e. turnover
+    and therefore trading cost. A single value keeps the default sweep 2D; give it
+    two or more and the movie becomes one frame per value instead of a rotation.
+
+# ------------------------------------------------------------- model constants --
+- name: NumLeaves
+  type: INT
+  default: 210
+  minValue: 2
+  description: LightGBM num_leaves, held fixed across the sweep.
+
+- name: LearningRate
+  type: FLOAT
+  default: 0.2
+  minValue: 0.0001
+  description: LightGBM learning_rate, held fixed across the sweep.
+
+- name: NumBoostRound
+  type: INT
+  default: 1000
+  minValue: 1
+  description: Maximum boosting rounds; early stopping usually ends the fit sooner.
+
+# ----------------------------------------------------------------- data window --
+# The default span is SHORTER than qlib's published benchmark (which trains from
+# 2008 and tests to 2020-08) because it cuts a point from 65 to about 40 seconds,
+# and a local smoke test is dominated by task count. The numbers are therefore NOT
+# comparable to the published Alpha158 benchmark; widen these for that:
+#   -p TrainSpan=2008-01-01:2014-12-31 -p ValidSpan=2015-01-01:2016-12-31 \
+#   -p TestSpan=2017-01-01:2020-08-01
+- name: TrainSpan
+  type: STRING
+  default: 2012-01-01:2015-12-31
+  description: Training segment as START:END.
+
+- name: ValidSpan
+  type: STRING
+  default: 2016-01-01:2016-12-31
+  description: Validation segment as START:END, used for early stopping.
+
+- name: TestSpan
+  type: STRING
+  default: 2017-01-01:2018-12-31
+  description: Out-of-sample backtest segment as START:END.
+
+- name: Market
+  type: STRING
+  default: csi300
+  description: qlib instrument universe.
+
+- name: Benchmark
+  type: STRING
+  default: SH000300
+  description: Benchmark index the excess return is measured against.
+
+- name: DatasetName
+  type: STRING
+  default: qlib_data_simple
+  allowedValues:
+  - qlib_data_simple
+  - qlib_data
+  description: >-
+    Which dataset to fetch. qlib_data_simple is a 51 MB CSI300 daily subset and is
+    enough for this sweep; qlib_data is the full 240 MB daily set.
+
+- name: Region
+  type: STRING
+  default: cn
+  allowedValues:
+  - cn
+  - us
+  description: Dataset region.
+
+# ---------------------------------------------------------------- plot control --
+- name: PlotMetric
+  type: STRING
+  default: 1day.excess_return_with_cost.information_ratio
+  description: >-
+    Metric drawn as the headline heatmap and the movie surface. Any key qlib
+    records, e.g. IC, Rank IC, or
+    1day.excess_return_without_cost.annualized_return.
+
+- name: PlotXParam
+  type: STRING
+  default: topk
+  description: Swept parameter on the heatmap x axis.
+
+- name: PlotYParam
+  type: STRING
+  default: max_depth
+  description: Swept parameter on the heatmap y axis.
+
+- name: PlotFrameParam
+  type: STRING
+  default: n_drop
+  description: >-
+    Swept parameter used as the movie's frame axis. If it has one value the movie
+    is a rotating 3D surface instead.
+
+- name: MovieFps
+  type: INT
+  default: 12
+  minValue: 1
+  maxValue: 60
+  description: Frame rate of the stitched movie.
+
+- name: PlotTitle
+  type: STRING
+  default: qlib LightGBM Alpha158 sweep
+  description: Title drawn on every image.
+
+# Directories and provenance are shared by every step, so they are set up once when
+# the environment is entered. Because this environment sits inside the wrap
+# environment, its onEnter is itself intercepted and runs in the container.
+#
+# Deliberately idempotent and non-destructive: it runs again before Train and
+# before Plot, so deleting anything here would destroy the previous step's output.
+jobEnvironments:
+- name: Sweep
+  script:
+    let:
+    - data_dir = Param.SessionDir + '/' + Param.DataSubdir
+    - results_dir = Param.SessionDir + '/' + Param.ResultsSubdir + '/' + Param.RunPrefix
+    - output_dir = Param.SessionDir + '/' + Param.OutputSubdir
+    actions:
+      onEnter:
+        command: bash
+        args:
+        - -c
+        - |
+          set -euo pipefail
+
+          mkdir -p "{{ data_dir }}" "{{ results_dir }}" "{{ output_dir }}"
+
+          {
+              echo "qlib        $(python -c 'import qlib; print(qlib.__version__)')"
+              echo "dataset     {{ Param.DatasetName }} ({{ Param.Region }})"
+              echo "market      {{ Param.Market }}   benchmark {{ Param.Benchmark }}"
+              echo "train       {{ Param.TrainSpan }}"
+              echo "valid       {{ Param.ValidSpan }}"
+              echo "test        {{ Param.TestSpan }}"
+              echo "depth       {{ Param.DepthRange }}"
+              echo "topk        {{ Param.TopkRange }}"
+              echo "n_drop      {{ Param.NDropRange }}"
+              echo "num_leaves  {{ Param.NumLeaves }}   lr {{ Param.LearningRate }}"
+              echo "nproc       $(nproc)"
+              echo "date        $(date -Is)"
+          } > "{{ output_dir }}/{{ Param.RunPrefix }}-env.txt"
+          cat "{{ output_dir }}/{{ Param.RunPrefix }}-env.txt"
+
+steps:
+# ---------------------------------------------------------------------- step 1 --
+- name: Prepare
+  # One task: fetch the dataset once, into a directory every Train task reads. On a
+  # farm this is the step that would populate shared storage or a job attachment.
+  let:
+  - data_dir = Param.SessionDir + '/' + Param.DataSubdir
+  script:
+    actions:
+      onRun:
+        command: bash
+        args:
+        - -c
+        - |
+          set -euo pipefail
+
+          # qlib writes a calendars/ directory at the root of an extracted dataset;
+          # its presence is the cheap check for "already fetched". Re-downloading a
+          # 51 MB archive on every rerun would dominate a small local sweep.
+          if [ -d "{{ data_dir }}/calendars" ]; then
+              echo "dataset already present at {{ data_dir }}, skipping the fetch"
+              du -sh "{{ data_dir }}" || true
+              exit 0
+          fi
+
+          echo "=== fetching {{ Param.DatasetName }} ({{ Param.Region }}) ==="
+          # get_data.py lives in the qlib checkout at /qlib, but it must not be run
+          # from there: /qlib/qlib shadows the installed package and has no compiled
+          # Cython extensions. The wrap environment sets the CWD to SessionDir, so
+          # this is already safe -- do not add a `cd /qlib`.
+          python /qlib/scripts/get_data.py qlib_data \
+              --name "{{ Param.DatasetName }}" \
+              --target_dir "{{ data_dir }}" \
+              --region "{{ Param.Region }}"
+
+          if [ ! -d "{{ data_dir }}/calendars" ]; then
+              echo "fetch finished but {{ data_dir }}/calendars is missing" >&2
+              exit 1
+          fi
+          echo "=== dataset ready ==="
+          du -sh "{{ data_dir }}"
+
+# ---------------------------------------------------------------------- step 2 --
+- name: Train
+  dependencies:
+  - dependsOn: Prepare
+  # One step-level binding, used by the stepEnvironment and the script below. A
+  # <StepTemplate>.let is in scope for both per the EXPR spec -- openjd-rs resolves
+  # it correctly inside a WRAP_ACTIONS hook; openjd-cli 0.7.5 does not.
+  let:
+  - data_dir = Param.SessionDir + '/' + Param.DataSubdir
+  - results_dir = Param.SessionDir + '/' + Param.ResultsSubdir + '/' + Param.RunPrefix
+
+  # Scoped to this step so it does NOT run before Plot. Clearing stale points has
+  # to happen once before the tasks and never after them: a rerun with a narrower
+  # range would otherwise leave a wider run's points behind, and the plot would show
+  # configurations this run never trained.
+  stepEnvironments:
+  - name: FreshResults
+    script:
+      actions:
+        onEnter:
+          command: bash
+          args:
+          - -c
+          - |
+            set -euo pipefail
+            mkdir -p "{{ results_dir }}"
+            rm -f "{{ results_dir }}"/metrics-*.json "{{ results_dir }}"/report-*.csv
+            echo "cleared stale sweep points in {{ results_dir }}"
+
+  parameterSpace:
+    # Three task parameters with no `combination` expression, so the task space is
+    # their cartesian product: every (depth, topk, n_drop) triple gets a task.
+    taskParameterDefinitions:
+    - name: MaxDepth
+      type: INT
+      range: "{{ Param.DepthRange }}"
+    - name: Topk
+      type: INT
+      range: "{{ Param.TopkRange }}"
+    - name: NDrop
+      type: INT
+      range: "{{ Param.NDropRange }}"
+  script:
+    # Task.Param.* is only visible to a script-level `let`. The tag identifies the
+    # point in every filename, so a partially failed sweep is diagnosable.
+    let:
+    - tag = 'd' + string(Task.Param.MaxDepth) + '-k' + string(Task.Param.Topk) + '-n' + string(Task.Param.NDrop)
+    actions:
+      onRun:
+        command: bash
+        args:
+        - -c
+        - |
+          set -euo pipefail
+
+          echo "=== depth={{ Task.Param.MaxDepth }} topk={{ Task.Param.Topk }} n_drop={{ Task.Param.NDrop }} ==="
+
+          if [ ! -d "{{ data_dir }}/calendars" ]; then
+              echo "no dataset at {{ data_dir }} - the Prepare step must run first" >&2
+              exit 1
+          fi
+
+          # n_drop cannot exceed topk: the strategy cannot swap out more names than
+          # it holds. Catch it here with a clear message rather than as a qlib
+          # traceback partway through a sweep.
+          if [ "{{ Task.Param.NDrop }}" -gt "{{ Task.Param.Topk }}" ]; then
+              echo "n_drop {{ Task.Param.NDrop }} exceeds topk {{ Task.Param.Topk }}" >&2
+              exit 1
+          fi
+
+          qlib-sweep \
+              --data-dir "{{ data_dir }}" \
+              --out-dir "{{ results_dir }}" \
+              --tag "{{ tag }}" \
+              --max-depth {{ Task.Param.MaxDepth }} \
+              --topk {{ Task.Param.Topk }} \
+              --n-drop {{ Task.Param.NDrop }} \
+              --num-leaves {{ Param.NumLeaves }} \
+              --learning-rate {{ Param.LearningRate }} \
+              --num-boost-round {{ Param.NumBoostRound }} \
+              --market "{{ Param.Market }}" \
+              --benchmark "{{ Param.Benchmark }}" \
+              --train "{{ Param.TrainSpan }}" \
+              --valid "{{ Param.ValidSpan }}" \
+              --test "{{ Param.TestSpan }}"
+
+          # The driver exits non-zero if qlib recorded nothing, so reaching here
+          # means metrics exist. Confirm the file the Plot step will read.
+          test -s "{{ results_dir }}/metrics-{{ tag }}.json" \
+              || { echo "metrics-{{ tag }}.json missing or empty" >&2; exit 1; }
+          echo "=== point {{ tag }} done ==="
+
+# ---------------------------------------------------------------------- step 3 --
+- name: Plot
+  # One task, and it cannot start until every Train task has written its metrics.
+  # Re-runnable on its own: `--step Plot` re-draws from what is already on disk,
+  # which is what you want while iterating on a chart.
+  dependencies:
+  - dependsOn: Train
+  let:
+  - results_dir = Param.SessionDir + '/' + Param.ResultsSubdir + '/' + Param.RunPrefix
+  - output_dir = Param.SessionDir + '/' + Param.OutputSubdir
+  - summary_txt = Param.SessionDir + '/' + Param.OutputSubdir + '/' + Param.RunPrefix + '-summary.txt'
+  script:
+    actions:
+      onRun:
+        command: bash
+        args:
+        - -c
+        - |
+          set -euo pipefail
+          shopt -s nullglob
+
+          points=("{{ results_dir }}"/metrics-*.json)
+          if [ "${#points[@]}" -eq 0 ]; then
+              echo "no sweep points in {{ results_dir }} - run the Train step first" >&2
+              exit 1
+          fi
+          echo "plotting ${#points[@]} sweep point(s)"
+
+          # One set of images over every point is the whole reason this is a sweep:
+          # a Train task can only see its own configuration.
+          qlib-plot "{{ results_dir }}" "{{ output_dir }}" "{{ Param.RunPrefix }}" \
+              --x-param "{{ Param.PlotXParam }}" \
+              --y-param "{{ Param.PlotYParam }}" \
+              --frame-param "{{ Param.PlotFrameParam }}" \
+              --metric "{{ Param.PlotMetric }}" \
+              --title "{{ Param.PlotTitle }}" \
+              --fps {{ Param.MovieFps }} | tee "{{ summary_txt }}"
+
+          # The movie is the one artifact that can be skipped for a legitimate
+          # reason (a 1x1 grid has no surface), so say plainly whether it exists
+          # rather than leaving the reader to search the output directory.
+          movie="{{ output_dir }}/{{ Param.RunPrefix }}-surface.mp4"
+          if [ -s "$movie" ]; then
+              echo "movie: $movie ($(du -h "$movie" | cut -f1))"
+          else
+              echo "movie: not produced - see the plot log above for why"
+          fi
