@@ -1,0 +1,5 @@
+Plugin=MayaBatch
+Name=Maya 2023 teapot (Deadline 10 MayaBatch)
+Frames=1
+ChunkSize=1
+OutputDirectory0=OUTPUT_DIR

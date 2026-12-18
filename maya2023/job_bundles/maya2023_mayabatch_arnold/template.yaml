@@ -1,0 +1,128 @@
+specificationVersion: jobtemplate-2023-09
+extensions: [EXPR]
+name: Maya 2023 mayabatch Arnold render
+description: |
+  Renders a Maya 2023 scene with Arnold inside `maya -batch`, in the Maya
+  2023.0 + MtoA 5.1 (Arnold 7.1) image. MtoA checks out its Arnold license
+  from the server in ADSKFLEX_LICENSE_FILE, which the worker sets for
+  Deadline Cloud usage-based licensing.
+
+  Paths saved in the scene (the texture) point at the submitting machine.
+  scripts/apply_path_mapping.py turns this session's path mapping rules into
+  Maya dirmap entries before the scene opens, so Maya finds the worker's copy.
+
+  Needs a queue whose environment provides DOCKER_HOST (for example a rootless
+  Docker daemon) and whose role can pull the image from ECR.
+
+parameterDefinitions:
+- name: SceneFile
+  type: PATH
+  objectType: FILE
+  dataFlow: IN
+  default: project/scenes/teapot.ma
+  description: The Maya scene to render.
+- name: ProjectDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: project
+  description: >
+    Directory with the scene's textures and other assets. Attached as a whole,
+    so the paths saved in the scene resolve through path mapping.
+- name: OutputDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: OUT
+  default: output
+- name: ScriptsDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: scripts
+- name: Frames
+  type: STRING
+  default: "1"
+- name: Camera
+  type: STRING
+  default: renderCam
+- name: ImageWidth
+  type: INT
+  default: 640
+  minValue: 16
+  maxValue: 8192
+- name: ImageHeight
+  type: INT
+  default: 480
+  minValue: 16
+  maxValue: 8192
+- name: AbortOnLicenseFail
+  type: STRING
+  default: "1"
+  allowedValues: ["0", "1"]
+  description: >
+    1 fails the task when Arnold gets no license. 0 lets Arnold render with a
+    watermark, for a local test without a license server.
+- name: MayaImage
+  type: STRING
+  default: 123456789012.dkr.ecr.us-west-2.amazonaws.com/legacy-dcc/maya2023:2023
+  description: Image with Maya 2023 and MtoA.
+
+steps:
+- name: Render
+  parameterSpace:
+    taskParameterDefinitions:
+    - name: Frame
+      type: INT
+      range: "{{Param.Frames}}"
+  stepEnvironments:
+  - name: MayaContainer
+    script:
+      actions:
+        onEnter:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", start, "{{Param.MayaImage}}",
+                 maya2023, "{{Session.WorkingDirectory}}",
+                 "{{Param.OutputDir}}", "{{Param.ProjectDir}}", "{{Param.ScriptsDir}}"]
+          timeout: 1800
+        onExit:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", stop, maya2023, "{{Session.WorkingDirectory}}"]
+  script:
+    actions:
+      onRun:
+        command: bash
+        args: ["{{Task.File.Run}}"]
+        cancelation:
+          mode: NOTIFY_THEN_TERMINATE
+    embeddedFiles:
+    - name: Run
+      type: TEXT
+      data: |
+        set -euo pipefail
+        RULES=""
+        if [[ -n {{ repr_sh(Session.PathMappingRulesFile) }} && -f {{ repr_sh(Session.PathMappingRulesFile) }} ]]; then
+            RULES={{ repr_sh(Session.WorkingDirectory) }}/path_mapping_rules.json
+            cp {{ repr_sh(Session.PathMappingRulesFile) }} "$RULES"
+        fi
+
+        # License server variables set on the worker (usage-based licensing on
+        # service-managed fleets) are forwarded into the container.
+        env_args=()
+        for v in ADSKFLEX_LICENSE_FILE LM_LICENSE_FILE FLEXLM_TIMEOUT; do
+            if [[ -n "${!v:-}" ]]; then env_args+=(-e "$v=${!v}"); echo "forwarding $v=${!v}"; fi
+        done
+
+        set -x
+        docker exec ${env_args[@]+"${env_args[@]}"} \
+            -e RENDER_SCENE={{ repr_sh(Param.SceneFile) }} \
+            -e RENDER_FRAME={{ Task.Param.Frame }} \
+            -e RENDER_OUTPUT_DIR={{ repr_sh(Param.OutputDir) }} \
+            -e RENDER_CAMERA={{ repr_sh(Param.Camera) }} \
+            -e RENDER_WIDTH={{ Param.ImageWidth }} \
+            -e RENDER_HEIGHT={{ Param.ImageHeight }} \
+            -e ABORT_ON_LICENSE_FAIL={{ Param.AbortOnLicenseFail }} \
+            -e PATH_MAPPING_RULES="$RULES" \
+            -e RENDER_SCRIPTS_DIR={{ repr_sh(Param.ScriptsDir) }} \
+            "$CONTAINER" \
+            maya -batch -command "python(\"exec(open(\\\"{{ Param.ScriptsDir }}/mayabatch_render.py\\\").read())\")"
+        ls -l {{ repr_sh(Param.OutputDir) }}
