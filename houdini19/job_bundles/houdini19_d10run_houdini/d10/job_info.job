@@ -1,0 +1,6 @@
+Plugin=Houdini
+Name=Houdini 19.0 sphere (Deadline 10 Houdini)
+Frames=1-2
+ChunkSize=1
+OutputDirectory0=OUTPUT_DIR
+OutputFilename0=houdini19_mantra.####.png

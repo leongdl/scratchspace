@@ -1,0 +1,122 @@
+specificationVersion: jobtemplate-2023-09
+extensions: [EXPR]
+name: Houdini 19.0 Deadline 10 Houdini (d10run)
+description: |
+  Runs a Deadline 10 Houdini job unchanged: the Deadline 10 job info and
+  plugin info files, run per frame by d10run (the Deadline 10 plugin runtime)
+  inside the houdini19-d10run image. The stock Houdini plugin starts
+  `hython hrender_dl.py` with the scene and renders the OutputDriver ROP, as
+  on a Deadline 10 Worker.
+
+  The plugin info file holds placeholders (SCENE_FILE, OUTPUT_DIR) that the
+  task fills with the job's SceneFile and OutputDir parameters, which
+  Deadline Cloud has already mapped to the worker. Paths saved INSIDE the
+  scene (the texture) are mapped by the Houdini plugin itself: d10run hands
+  it this session's path mapping rules (--pathmap), and the plugin sets
+  HOUDINI_PATHMAP and rewrites the scene's file parameters with
+  `deadlinecommand --CheckPathMappingInFile`, as a Deadline 10 Worker does.
+
+  Needs a queue whose environment provides DOCKER_HOST and whose role can
+  pull the image from ECR. hython and Mantra check out their licenses from
+  SESI_LMHOST, which the task forwards from the worker into the container.
+
+parameterDefinitions:
+- name: SceneFile
+  type: PATH
+  objectType: FILE
+  dataFlow: IN
+  default: project/scene.hip
+- name: ProjectDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: project
+- name: OutputDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: OUT
+  default: output
+  description: The plugin info's Output names a file in this folder.
+- name: D10Dir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: d10
+  description: Folder with the Deadline 10 job_info.job and plugin_info.job.
+- name: ScriptsDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: scripts
+  description: Holds container.sh and houdini_license.sh.
+- name: Frames
+  type: STRING
+  default: "1-2"
+- name: Image
+  type: STRING
+  default: 123456789012.dkr.ecr.us-west-2.amazonaws.com/legacy-dcc/houdini19-d10run:19.0.455
+
+steps:
+- name: Houdini
+  parameterSpace:
+    taskParameterDefinitions:
+    - name: Frame
+      type: INT
+      range: "{{Param.Frames}}"
+  stepEnvironments:
+  - name: D10RunContainer
+    script:
+      actions:
+        onEnter:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", start, "{{Param.Image}}", d10run,
+                 "{{Session.WorkingDirectory}}", "{{Param.OutputDir}}", "{{Param.ProjectDir}}",
+                 "{{Param.D10Dir}}", "{{Param.ScriptsDir}}"]
+          timeout: 1800
+        onExit:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", stop, d10run, "{{Session.WorkingDirectory}}"]
+  script:
+    actions:
+      onRun:
+        command: bash
+        args: ["{{Task.File.Run}}"]
+        cancelation:
+          mode: NOTIFY_THEN_TERMINATE
+    embeddedFiles:
+    - name: Run
+      type: TEXT
+      data: |
+        set -euo pipefail
+        SESSION_DIR={{ repr_sh(Session.WorkingDirectory) }}
+        WORK="$SESSION_DIR/d10"
+        mkdir -p "$WORK" {{ repr_sh(Param.OutputDir) }}
+
+        # Fill the placeholders with this worker's paths.
+        for f in job_info.job plugin_info.job; do
+            sed -e "s#SCENE_FILE#"{{ repr_sh(Param.SceneFile) }}"#" \
+                -e "s#OUTPUT_DIR#"{{ repr_sh(Param.OutputDir) }}"#" \
+                {{ repr_sh(Param.D10Dir) }}/$f > "$WORK/$f"
+        done
+        cat "$WORK/plugin_info.job"
+
+        pathmap=()
+        if [[ -n {{ repr_sh(Session.PathMappingRulesFile) }} && -f {{ repr_sh(Session.PathMappingRulesFile) }} ]]; then
+            cp {{ repr_sh(Session.PathMappingRulesFile) }} "$WORK/path_mapping_rules.json"
+            pathmap=(--pathmap "$WORK/path_mapping_rules.json")
+        fi
+
+        env_args=()
+        for v in SESI_LMHOST; do
+            if [[ -n "${!v:-}" ]]; then env_args+=(-e "$v=${!v}"); echo "forwarding $v=${!v}"; fi
+        done
+        docker exec ${env_args[@]+"${env_args[@]}"} "$CONTAINER" \
+            bash {{ repr_sh(Param.ScriptsDir) }}/houdini_license.sh
+
+        set -x
+        docker exec ${env_args[@]+"${env_args[@]}"} "$CONTAINER" \
+            d10run "$WORK/job_info.job" "$WORK/plugin_info.job" \
+                --plugindir /opt/deadline10/plugins \
+                --overrideframes {{ Task.Param.Frame }} \
+                ${pathmap[@]+"${pathmap[@]}"}
+        ls -l {{ repr_sh(Param.OutputDir) }}

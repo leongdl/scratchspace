@@ -1,0 +1,35 @@
+# syntax=docker/dockerfile:1
+# The Houdini 19.0.455 image plus d10run, the Deadline 10 plugin runtime, and
+# the Deadline 10 Houdini plugin, so Deadline 10 Houdini jobs (job info and
+# plugin info files) run on Deadline Cloud unchanged.
+#
+# Build with:
+#   docker build -f Dockerfile.d10run \
+#       --build-context d10run=DIR_WITH_d10run \
+#       --build-context d10plugins=DEADLINE_REPOSITORY/plugins \
+#       -t houdini19-d10run:19.0.455 .
+# d10run is the linux-64 binary (BealineD10Runtime scripts/build.sh writes it
+# to build/bin/d10run). The plugins folder is a Deadline 10.4.3.4 Repository's.
+
+ARG BASE_IMAGE=houdini19:19.0.455
+FROM ${BASE_IMAGE}
+
+# deadlinecommand is d10run under another name. The plugin's hrender_dl.py
+# runs `deadlinecommand --CheckPathMappingInFile` from PATH to map the scene's
+# parameters.
+COPY --from=d10run --chmod=0755 d10run /opt/d10run/bin/d10run
+RUN ln -s d10run /opt/d10run/bin/deadlinecommand
+
+# Only the plugin this image runs, without its unit tests. d10run --fix-plugins
+# applies d10run's Python 3.11+ edits to the Deadline 10 plugin code, which was
+# written for Deadline 10's Python 3.10. The plugin's default Houdini 19.0
+# hython, /opt/hfs19.0/bin/hython, is where the base image installs it, so no
+# plugin configuration is needed.
+COPY --from=d10plugins --exclude=tests Houdini /opt/deadline10/plugins/Houdini
+RUN /opt/d10run/bin/d10run --fix-plugins /opt/deadline10/plugins \
+    && chmod -R a+rX /opt/deadline10
+
+ENV PATH=/opt/d10run/bin:${PATH} \
+    D10RUN_PLUGINDIR=/opt/deadline10/plugins
+
+RUN d10run --python-check 'import sys; print("d10run python", sys.version.split()[0])'
