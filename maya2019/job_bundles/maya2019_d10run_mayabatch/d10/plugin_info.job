@@ -1,0 +1,14 @@
+SceneFile=SCENE_FILE
+Version=2019
+Build=64bit
+ProjectPath=PROJECT_DIR
+OutputFilePath=OUTPUT_DIR
+OutputFilePrefix=teapot
+Renderer=MayaSoftware
+Camera=renderCam
+ImageWidth=640
+ImageHeight=480
+StrictErrorChecking=False
+UseLegacyRenderLayers=0
+LocalRendering=False
+MaxProcessors=0

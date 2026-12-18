@@ -1,0 +1,198 @@
+specificationVersion: jobtemplate-2023-09
+extensions: [EXPR]
+name: Maya 2019 mayabatch Arnold render
+description: |
+  Renders a Maya 2019 scene with Arnold in two steps, each in its own container:
+
+    Export  `maya -batch` in the Maya 2019 + MtoA 3.1 image writes one .ass per
+            frame. Exporting needs no Arnold license.
+    Render  kick from Arnold 7.5 renders each .ass. The newer Arnold checks out
+            a license that Deadline Cloud usage-based licensing serves.
+
+  The .ass keeps the paths as saved on the submitting machine. Each step maps
+  them with its own session's path mapping rules (scripts/apply_path_mapping.py):
+  the Export step maps the scene path, the Render step writes the rules as an
+  Arnold path map (ARNOLD_PATHMAP) so kick finds the textures.
+
+  Needs a queue whose environment provides DOCKER_HOST (for example a rootless
+  Docker daemon) and whose role can pull both images from ECR.
+
+parameterDefinitions:
+- name: SceneFile
+  type: PATH
+  objectType: FILE
+  dataFlow: IN
+  default: project/scenes/teapot.ma
+  description: The Maya scene to render.
+- name: ProjectDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: project
+  description: >
+    Directory with the scene's textures and other assets. Attached as a whole,
+    so the paths saved in the scene resolve through path mapping.
+- name: OutputDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: OUT
+  default: output
+  description: Rendered images go here, and the exported .ass files to its ass/ subdirectory.
+- name: ScriptsDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: scripts
+- name: Frames
+  type: STRING
+  default: "1"
+- name: Camera
+  type: STRING
+  default: renderCam
+- name: ImageWidth
+  type: INT
+  default: 640
+  minValue: 16
+  maxValue: 8192
+- name: ImageHeight
+  type: INT
+  default: 480
+  minValue: 16
+  maxValue: 8192
+- name: MayaImage
+  type: STRING
+  default: 123456789012.dkr.ecr.us-west-2.amazonaws.com/legacy-dcc/maya2019:2019
+  description: Image with Maya 2019 and MtoA, for the Export step.
+- name: KickImage
+  type: STRING
+  default: 123456789012.dkr.ecr.us-west-2.amazonaws.com/arnold-kick:7.5
+  description: Image with Arnold 7 kick, for the Render step.
+- name: AbortOnLicenseFail
+  type: INT
+  default: 1
+  allowedValues: [0, 1]
+  description: >
+    1 fails the Render task when kick gets no Arnold license. 0 renders with
+    the watermark instead, for testing without a license server.
+
+steps:
+- name: Export
+  parameterSpace:
+    taskParameterDefinitions:
+    - name: Frame
+      type: INT
+      range: "{{Param.Frames}}"
+  stepEnvironments:
+  - name: MayaContainer
+    script:
+      actions:
+        onEnter:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", start, "{{Param.MayaImage}}",
+                 maya2019, "{{Session.WorkingDirectory}}",
+                 "{{Param.OutputDir}}", "{{Param.ProjectDir}}", "{{Param.ScriptsDir}}"]
+          timeout: 1800
+        onExit:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", stop, maya2019, "{{Session.WorkingDirectory}}"]
+  script:
+    actions:
+      onRun:
+        command: bash
+        args: ["{{Task.File.Run}}"]
+        cancelation:
+          mode: NOTIFY_THEN_TERMINATE
+    embeddedFiles:
+    - name: Run
+      type: TEXT
+      data: |
+        set -euo pipefail
+        RULES=""
+        if [[ -n {{ repr_sh(Session.PathMappingRulesFile) }} && -f {{ repr_sh(Session.PathMappingRulesFile) }} ]]; then
+            RULES={{ repr_sh(Session.WorkingDirectory) }}/path_mapping_rules.json
+            cp {{ repr_sh(Session.PathMappingRulesFile) }} "$RULES"
+        fi
+        set -x
+        docker exec \
+            -e RENDER_MODE=export \
+            -e RENDER_SCENE={{ repr_sh(Param.SceneFile) }} \
+            -e RENDER_FRAME={{ Task.Param.Frame }} \
+            -e RENDER_OUTPUT_DIR={{ repr_sh(Param.OutputDir) }} \
+            -e RENDER_CAMERA={{ repr_sh(Param.Camera) }} \
+            -e RENDER_WIDTH={{ Param.ImageWidth }} \
+            -e RENDER_HEIGHT={{ Param.ImageHeight }} \
+            -e PATH_MAPPING_RULES="$RULES" \
+            -e RENDER_SCRIPTS_DIR={{ repr_sh(Param.ScriptsDir) }} \
+            "$CONTAINER" \
+            maya -batch -command "python(\"execfile(\\\"{{ Param.ScriptsDir }}/mayabatch_render.py\\\")\")"
+
+- name: Render
+  dependencies:
+  - dependsOn: Export
+  parameterSpace:
+    taskParameterDefinitions:
+    - name: Frame
+      type: INT
+      range: "{{Param.Frames}}"
+  stepEnvironments:
+  - name: KickContainer
+    script:
+      actions:
+        onEnter:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", start, "{{Param.KickImage}}",
+                 kick, "{{Session.WorkingDirectory}}",
+                 "{{Param.OutputDir}}", "{{Param.ProjectDir}}", "{{Param.ScriptsDir}}"]
+          timeout: 1800
+        onExit:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", stop, kick, "{{Session.WorkingDirectory}}"]
+  script:
+    actions:
+      onRun:
+        command: bash
+        args: ["{{Task.File.Run}}"]
+        cancelation:
+          mode: NOTIFY_THEN_TERMINATE
+    embeddedFiles:
+    - name: Run
+      type: TEXT
+      data: |
+        set -euo pipefail
+        SESSION_DIR={{ repr_sh(Session.WorkingDirectory) }}
+        SCRIPTS={{ repr_sh(Param.ScriptsDir) }}
+        OUT={{ repr_sh(Param.OutputDir) }}
+        FRAME=$(printf '%04d' {{ Task.Param.Frame }})
+        ASS="$OUT/ass/teapot.$FRAME.ass"
+        [[ -f "$ASS" ]] || { echo "Missing $ASS from the Export step"; exit 1; }
+
+        RULES=""
+        if [[ -n {{ repr_sh(Session.PathMappingRulesFile) }} && -f {{ repr_sh(Session.PathMappingRulesFile) }} ]]; then
+            RULES="$SESSION_DIR/path_mapping_rules.json"
+            cp {{ repr_sh(Session.PathMappingRulesFile) }} "$RULES"
+        fi
+
+        # License server variables set on the worker (usage-based licensing on
+        # service-managed fleets) are forwarded into the container.
+        env_args=()
+        for v in ADSKFLEX_LICENSE_FILE LM_LICENSE_FILE FLEXLM_TIMEOUT; do
+            if [[ -n "${!v:-}" ]]; then env_args+=(-e "$v=${!v}"); echo "forwarding $v=${!v}"; fi
+        done
+
+        set -x
+        docker exec ${env_args[@]+"${env_args[@]}"} "$CONTAINER" bash -euo pipefail -c '
+            pathmap="$1/arnold_pathmap.json"
+            if [[ -n "$4" ]]; then
+                python3 "$2/apply_path_mapping.py" arnold-pathmap "$4" "$pathmap"
+                export ARNOLD_PATHMAP="$pathmap"
+            fi
+            python3 "$2/upgrade_ass_for_arnold7.py" "$3" "$1/render.ass"
+            # -o overrides the driver path stored in the .ass, which names the
+            # Export session; .tx files are not generated next to read-only inputs.
+            kick -dw -dp -nostdin -nokeypress -v 2 \
+                -set options.texture_auto_generate_tx false \
+                -set options.abort_on_license_fail "$6" \
+                -o "$5" "$1/render.ass"
+        ' kick "$SESSION_DIR" "$SCRIPTS" "$ASS" "$RULES" "$OUT/teapot.$FRAME.png" \
+            "$([[ {{ Param.AbortOnLicenseFail }} == 1 ]] && echo true || echo false)"
+        ls -l "$OUT/teapot.$FRAME.png"

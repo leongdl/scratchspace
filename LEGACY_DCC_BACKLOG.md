@@ -24,7 +24,7 @@ checked 2026-12-18: Maya 2024-2027, Nuke 15-17, Houdini 19.5-22.0, Cinema 4D
 | 0 | maya2020 | `Autodesk_Maya_2020*_Linux_64bit.tgz` | `aswf/ci-base:2020` (CentOS 7) | MayaBatch | done: Arnold via export + kick 7.5 (licensed); Deadline 10 job with Maya Software |
 | 1 | maya2022 | `Autodesk_Maya_2022*_Linux_64bit.tgz` | `aswf/ci-base:2022` | MayaBatch | done: licensed Arnold 7.0 inside `maya -batch` (`87616ARNOL_2022_0F`); Deadline 10 MayaBatch job with Arnold, licensed |
 | 2 | maya2023 | `Autodesk_Maya_2023*_Linux_64bit.tgz` | `aswf/ci-base:2023` | MayaBatch | done: licensed Arnold 7.1 inside `maya -batch` (`87752ARNOL_2023_0F`); Deadline 10 MayaBatch job with Arnold, licensed |
-| 3 | maya2019 | `Autodesk_Maya_2019*_Linux_64bit.tgz` | `aswf/ci-base:2019` or CentOS 7 | MayaBatch | |
+| 3 | maya2019 | `Autodesk_Maya_2019*_Linux_64bit.tgz` | `aswf/ci-base:2019` or CentOS 7 | MayaBatch | done: MtoA 3.1 asks for `86985ARNOL_2018_0F`, not served, so export + kick 7.5 (licensed); Deadline 10 MayaBatch job with Maya Software |
 | 4 | nuke13 | `Nuke13.2v*-linux-x86_64.tgz` | `aswf/ci-base:2021` | Nuke | |
 | 5 | nuke12 | `Nuke12.2v*-linux-x86_64.tgz` | `aswf/ci-base:2020` | Nuke | |
 | 6 | houdini19 | `houdini-19.0.*-linux_x86_64_gcc9.3.tar.gz` | `aswf/ci-base:2021` | Houdini | |
