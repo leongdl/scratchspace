@@ -28,7 +28,7 @@ checked 2026-12-18: Maya 2024-2027, Nuke 15-17, Houdini 19.5-22.0, Cinema 4D
 | 4 | nuke13 | `Nuke13.2v*-linux-x86_64.tgz` | `aswf/ci-base:2021` | Nuke | done: `nuke_r` render license served (`nuke 2023.0201 render only`); Deadline 10 Nuke job, licensed |
 | 5 | nuke12 | `Nuke12.2v*-linux-x86_64.tgz` | `aswf/ci-base:2020` | Nuke | done: `nuke_r` render license served (`nuke 2021.0903 render only`); Deadline 10 Nuke job, licensed |
 | 6 | houdini19 | `houdini-19.0.*-linux_x86_64_gcc9.3.tar.gz` | `aswf/ci-base:2021` | Houdini | done: Commercial license via `SESI_LMHOST` (22.0 keys serve 19.0); Mantra and Karma; Deadline 10 Houdini job, licensed |
-| 7 | houdini18 | `houdini-18.5.*-linux_x86_64_gcc6.3.tar.gz` | `aswf/ci-base:2020` | Houdini | |
+| 7 | houdini18 | `houdini-18.5.*-linux_x86_64_gcc6.3.tar.gz` | `aswf/ci-base:2020` | Houdini | done: Commercial license via `SESI_LMHOST` (22.0 keys serve 18.5, Python 2.7 build); Mantra and Karma; Deadline 10 Houdini job, licensed |
 | 8 | cinema4d2024 | `Cinema4D_2024_*_Linux.sh` | Rocky Linux 9 | Cinema4DBatch | |
 | 9 | cinema4d2023 | `Cinema4D_2023_*_Linux.sh` | Rocky Linux 9 | Cinema4DBatch | |
 | 10 | cinema4dR25 | `Cinema4D_R25_*_Linux.sh` | Rocky Linux 8 | Cinema4DBatch | |

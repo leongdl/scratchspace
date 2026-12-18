@@ -1,0 +1,9 @@
+SceneFile=SCENE_FILE
+Output=OUTPUT_DIR/houdini18_mantra.$F4.png
+OutputDriver=/out/mantra1
+IgnoreInputs=False
+Version=18.5
+Build=None
+OpenCLUseGPU=False
+GPUsPerTask=0
+SelectGPUDevices=

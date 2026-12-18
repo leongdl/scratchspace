@@ -1,0 +1,137 @@
+specificationVersion: jobtemplate-2023-09
+extensions: [EXPR]
+name: Houdini 18.5 render
+description: |
+  Renders a ROP of a Houdini 18.5 scene, one frame per task, with hython
+  running scripts/hython_render.py in the Houdini 18.5.408 image. hython
+  checks out a Houdini license, and the ROP's renderer (Mantra or Karma) a
+  render license, from the server in SESI_LMHOST, which the worker sets for
+  Deadline Cloud usage-based licensing.
+
+  Paths saved in the scene (the texture) point at the submitting machine. The
+  task gives Houdini this session's path mapping rules twice: as
+  HOUDINI_PATHMAP, which Houdini and Mantra apply to every file they open,
+  and through scripts/apply_path_mapping.py, which rewrites the scene's file
+  parameters after it loads and prints each mapped path. Before hython
+  starts, the same module lists the absolute paths saved in the .hip with
+  their mapped paths and fails the task if an input is missing; that check
+  needs no license.
+
+  Needs a queue whose environment provides DOCKER_HOST (for example a rootless
+  Docker daemon) and whose role can pull the image from ECR.
+
+parameterDefinitions:
+- name: SceneFile
+  type: PATH
+  objectType: FILE
+  dataFlow: IN
+  default: project/scene.hip
+  description: The Houdini scene to render.
+- name: ProjectDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: project
+  description: >
+    Directory with the scene's textures and other inputs. Attached as a
+    whole, so the paths saved in the scene resolve through path mapping.
+- name: OutputDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: OUT
+  default: output
+  description: The ROP writes its images here, keeping their file name.
+- name: ScriptsDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: scripts
+- name: Rop
+  type: STRING
+  default: /out/mantra1
+  description: The ROP to render, /out/mantra1 (Mantra) or /out/karma1 (Karma CPU) in the sample scene.
+- name: Frames
+  type: STRING
+  default: "1-2"
+- name: SkipRender
+  type: STRING
+  default: "0"
+  allowedValues: ["0", "1"]
+  description: >
+    1 runs only the license-free path mapping check and skips hython, for a
+    local test without a license server.
+- name: HoudiniImage
+  type: STRING
+  default: 123456789012.dkr.ecr.us-west-2.amazonaws.com/legacy-dcc/houdini18:18.5.408
+  description: Image with Houdini 18.5.408.
+
+steps:
+- name: Render
+  parameterSpace:
+    taskParameterDefinitions:
+    - name: Frame
+      type: INT
+      range: "{{Param.Frames}}"
+  stepEnvironments:
+  - name: HoudiniContainer
+    script:
+      actions:
+        onEnter:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", start, "{{Param.HoudiniImage}}",
+                 houdini18, "{{Session.WorkingDirectory}}",
+                 "{{Param.OutputDir}}", "{{Param.ProjectDir}}", "{{Param.ScriptsDir}}"]
+          timeout: 1800
+        onExit:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", stop, houdini18, "{{Session.WorkingDirectory}}"]
+  script:
+    actions:
+      onRun:
+        command: bash
+        args: ["{{Task.File.Run}}"]
+        cancelation:
+          mode: NOTIFY_THEN_TERMINATE
+    embeddedFiles:
+    - name: Run
+      type: TEXT
+      data: |
+        set -euo pipefail
+        SCRIPTS={{ repr_sh(Param.ScriptsDir) }}
+        # Houdini's own Python 2.7 runs the license-free steps.
+        PY=/opt/hfs18.5/python/bin/python2.7
+        RULES=""
+        if [[ -n {{ repr_sh(Session.PathMappingRulesFile) }} && -f {{ repr_sh(Session.PathMappingRulesFile) }} ]]; then
+            RULES={{ repr_sh(Session.WorkingDirectory) }}/path_mapping_rules.json
+            cp {{ repr_sh(Session.PathMappingRulesFile) }} "$RULES"
+        fi
+
+        # License-free: list the scene's saved paths, mapped, and fail on a missing input.
+        docker exec "$CONTAINER" "$PY" "$SCRIPTS/apply_path_mapping.py" check "$RULES" {{ repr_sh(Param.SceneFile) }}
+        PATHMAP=$(docker exec "$CONTAINER" "$PY" "$SCRIPTS/apply_path_mapping.py" pathmap "$RULES")
+        if [[ {{ Param.SkipRender }} == 1 ]]; then
+            echo "HOUDINI_PATHMAP would be: ${PATHMAP:-<unset>}"
+            echo "SkipRender=1: not starting hython"
+            exit 0
+        fi
+
+        # License server variables set on the worker (usage-based licensing on
+        # service-managed fleets) are forwarded into the container, and
+        # hserver is pointed at SESI_LMHOST.
+        env_args=()
+        for v in SESI_LMHOST; do
+            if [[ -n "${!v:-}" ]]; then env_args+=(-e "$v=${!v}"); echo "forwarding $v=${!v}"; fi
+        done
+        [[ -n "$PATHMAP" ]] && env_args+=(-e "HOUDINI_PATHMAP=$PATHMAP")
+        docker exec ${env_args[@]+"${env_args[@]}"} "$CONTAINER" bash "$SCRIPTS/houdini_license.sh"
+
+        set -x
+        docker exec ${env_args[@]+"${env_args[@]}"} \
+            -e PATH_MAPPING_RULES="$RULES" \
+            -e RENDER_HIP={{ repr_sh(Param.SceneFile) }} \
+            -e RENDER_ROP={{ repr_sh(Param.Rop) }} \
+            -e RENDER_FRAME={{ Task.Param.Frame }} \
+            -e RENDER_OUTPUT_DIR={{ repr_sh(Param.OutputDir) }} \
+            "$CONTAINER" \
+            hython "$SCRIPTS/hython_render.py"
+        ls -l {{ repr_sh(Param.OutputDir) }}
