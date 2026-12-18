@@ -1,0 +1,42 @@
+# Legacy DCC backlog: versions Deadline Cloud doesn't ship
+
+Each item is a pair of samples, built like [maya2020](maya2020/):
+
+1. **Raw image and job.** A container with the DCC and an OpenJD job that runs
+   its command-line renderer, with a Python path-mapping example.
+2. **Deadline 10 job.** The same image plus a Deadline 10 plugin runtime and
+   the stock Deadline 10 plugin, running an unchanged Deadline 10 job. The
+   runtime and the plugins are not in this repository; you supply them at
+   build time.
+
+Each item is verified on a service-managed fleet with rootless Docker and
+usage-based licensing.
+
+"Supported" is the Linux list of the `deadline-cloud` conda channel
+([Default conda queue environment](https://docs.aws.amazon.com/deadline-cloud/latest/userguide/create-queue-environment.html)),
+checked 2026-12-18: Maya 2024-2027, Nuke 15-17, Houdini 19.5-22.0, Cinema 4D
+2025-2027.
+
+## Items
+
+| # | Item | Linux installer you supply | Base image | Deadline 10 plugin | Status |
+|---|---|---|---|---|---|
+| 0 | maya2020 | `Autodesk_Maya_2020*_Linux_64bit.tgz` | `aswf/ci-base:2020` (CentOS 7) | MayaBatch | done: Arnold via export + kick 7.5 (licensed); Deadline 10 job with Maya Software |
+| 1 | maya2022 | `Autodesk_Maya_2022*_Linux_64bit.tgz` | `aswf/ci-base:2022` | MayaBatch | |
+| 2 | maya2023 | `Autodesk_Maya_2023*_Linux_64bit.tgz` | `aswf/ci-base:2023` | MayaBatch | |
+| 3 | maya2019 | `Autodesk_Maya_2019*_Linux_64bit.tgz` | `aswf/ci-base:2019` or CentOS 7 | MayaBatch | |
+| 4 | nuke13 | `Nuke13.2v*-linux-x86_64.tgz` | `aswf/ci-base:2021` | Nuke | |
+| 5 | nuke12 | `Nuke12.2v*-linux-x86_64.tgz` | `aswf/ci-base:2020` | Nuke | |
+| 6 | houdini19 | `houdini-19.0.*-linux_x86_64_gcc9.3.tar.gz` | `aswf/ci-base:2021` | Houdini | |
+| 7 | houdini18 | `houdini-18.5.*-linux_x86_64_gcc6.3.tar.gz` | `aswf/ci-base:2020` | Houdini | |
+| 8 | cinema4d2024 | `Cinema4D_2024_*_Linux.sh` | Rocky Linux 9 | Cinema4DBatch | |
+| 9 | cinema4d2023 | `Cinema4D_2023_*_Linux.sh` | Rocky Linux 9 | Cinema4DBatch | |
+| 10 | cinema4dR25 | `Cinema4D_R25_*_Linux.sh` | Rocky Linux 8 | Cinema4DBatch | |
+
+## Licensing
+
+Usage-based licensing serves current feature versions. Maya 2020's MtoA 4.0
+asked for `87287ARNOL_2020_0F`, which it doesn't serve, so its Arnold renders
+are watermarked and the sample exports `.ass` for kick 7.5 instead. Each item
+records what its license checkout answered, and falls back to the same split,
+or to the DCC's license-free renderer, when the old version gets no license.
