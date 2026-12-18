@@ -1,0 +1,30 @@
+# syntax=docker/dockerfile:1
+# The Maya 2022 image plus d10run, the Deadline 10 plugin runtime, and the
+# Deadline 10 MayaBatch plugin, so Deadline 10 MayaBatch jobs (job info and
+# plugin info files) run on Deadline Cloud unchanged.
+#
+# Build with:
+#   docker build -f Dockerfile.d10run \
+#       --build-context d10run=DIR_WITH_d10run \
+#       --build-context d10plugins=DEADLINE_REPOSITORY/plugins \
+#       -t maya2022-mtoa-d10run:2022 .
+# d10run is the linux-64 binary (BealineD10Runtime scripts/build.sh writes it
+# to build/bin/d10run). The plugins folder is a Deadline 10.4.3.4 Repository's.
+
+ARG BASE_IMAGE=maya2022-mtoa:2022
+FROM ${BASE_IMAGE}
+
+COPY --from=d10run --chmod=0755 d10run /opt/d10run/bin/d10run
+RUN ln -s d10run /opt/d10run/bin/deadlinecommand
+
+# Only the plugin this image runs. d10run --fix-plugins applies d10run's
+# Python 3.11+ edits to the Deadline 10 plugin code, which was written for
+# Deadline 10's Python 3.10.
+COPY --from=d10plugins MayaBatch /opt/deadline10/plugins/MayaBatch
+RUN /opt/d10run/bin/d10run --fix-plugins /opt/deadline10/plugins \
+    && chmod -R a+rX /opt/deadline10
+
+ENV PATH=/opt/d10run/bin:${PATH} \
+    D10RUN_PLUGINDIR=/opt/deadline10/plugins
+
+RUN d10run --python-check 'import sys; print("d10run python", sys.version.split()[0])'

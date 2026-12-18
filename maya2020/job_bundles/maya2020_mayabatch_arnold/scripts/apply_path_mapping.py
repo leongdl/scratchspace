@@ -50,7 +50,16 @@ def load_rules(rules_file):
         source = rule["source_path"]
         if is_windows:
             source = source.replace("\\", "/")
-        rules.append((source.rstrip("/"), rule["destination_path"].rstrip("/"), is_windows))
+        source = source.rstrip("/")
+        if not source or (is_windows and len(source) == 2 and source[1] == ":"):
+            # Job attachments make "/" (or a drive) the root when the job's paths
+            # share no folder below it. dirmap can't map the root, so refuse it
+            # with a reason instead of failing inside Maya.
+            raise ValueError(
+                "Path mapping rule {0!r} -> {1!r} maps the file system root. Keep the "
+                "scene, the project and the output directory under one folder so job "
+                "attachments map that folder instead.".format(rule["source_path"], rule["destination_path"]))
+        rules.append((source, rule["destination_path"].rstrip("/"), is_windows))
     rules.sort(key=lambda r: len(r[0]), reverse=True)
     return rules
 

@@ -137,6 +137,12 @@ worker sets the first and last for usage-based licensing.
 
 ## Troubleshooting
 
+- **The job fails with "maps the file system root".** Job attachments map the
+  closest folder that holds every path the job names. When the scene, the
+  project and the output directory share no folder below `/`, the rule maps
+  `/` itself, which `dirmap` can't express, so `apply_path_mapping.py` stops
+  with that message. Keep the project and the output directory under one
+  folder (the default `submit.sh` output folder is beside the project).
 - **kick hangs or aborts with `realloc(): invalid pointer` in
   `udev_enumerate_scan_devices`.** FlexNet's host ID scan crashes in libudev
   under rootless Docker. The kick image removes `libudev.so.1` for this

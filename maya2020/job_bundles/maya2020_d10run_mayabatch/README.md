@@ -24,6 +24,11 @@ the options, roughly in order of effort:
 
 ## What doesn't work with Maya 2020
 
+- **Paths that share no folder.** When the scene, the project and the output
+  directory share no folder below `/`, job attachments map `/` itself.
+  MayaBatch then adds `dirmap -m "/" ...` and maps the scene path twice, so
+  the scene doesn't load (`Cannot load scene "/sessions/.../sessions/..."`).
+  Keep them under one folder.
 - **Arnold inside MayaBatch.** A MayaBatch job with `Renderer=Arnold` gets the
   watermark. It runs MtoA 4.0, and the SMF license server has no license for
   that Arnold version. The fix is MtoA 5.0 for Maya 2020, or option 5.

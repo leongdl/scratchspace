@@ -117,6 +117,8 @@ try:
     main()
 except Exception:
     import traceback
-    traceback.print_exc()
+    # stdout: stderr is block-buffered on a pipe and os._exit doesn't flush it.
+    traceback.print_exc(file=sys.stdout)
+    sys.stdout.flush()
     # maya -batch exits 0 after an exception in -command; force a failure.
     os._exit(1)

@@ -37,7 +37,7 @@ if grep -q 'MTOA_VERSION=' <<< "$out"; then
 else
     fail "mayapy could not load mtoa:"; tail -n 20 <<< "$out" >&2
 fi
-timeout 60 kick -av 2>&1 | head -n 2 | sed 's/^/        /'
+timeout 60 kick -av 2>&1 | head -n 2 | sed 's/^/        /'; echo
 
 # Arnold licensing against a server that does not exist: a checkout error is
 # expected; "product key not found (44)" means the .pit lacks the Arnold key.
