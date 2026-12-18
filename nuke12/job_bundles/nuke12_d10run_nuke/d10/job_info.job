@@ -1,0 +1,6 @@
+Plugin=Nuke
+Name=Nuke 12.2 comp (Deadline 10 Nuke)
+Frames=1-2
+ChunkSize=1
+OutputDirectory0=OUTPUT_DIR
+OutputFilename0=nuke12_comp.####.png

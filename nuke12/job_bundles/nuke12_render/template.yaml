@@ -1,0 +1,126 @@
+specificationVersion: jobtemplate-2023-09
+extensions: [EXPR]
+name: Nuke 12.2 render
+description: |
+  Renders a Nuke 12.2 script, one frame per task, with `Nuke12.2 -t` running
+  scripts/nuke_render.py in the Nuke 12.2v9 image. Nuke checks out a render
+  license (RLM feature nuke_r, version 2021.0903) from the server in
+  foundry_LICENSE, which the worker sets for Deadline Cloud usage-based
+  licensing. Nuke 12 runs the render script with its own Python 2.7.
+
+  Paths saved in the script (the Read's texture) point at the submitting
+  machine. scripts/nuke_startup/init.py installs this session's path mapping
+  rules as a Nuke filename filter when Nuke starts, so Nuke finds the
+  worker's copy. Before Nuke starts, scripts/apply_path_mapping.py lists the
+  script's file knobs with their mapped paths and fails the task if an input
+  is missing; that check needs no license.
+
+  Needs a queue whose environment provides DOCKER_HOST (for example a rootless
+  Docker daemon) and whose role can pull the image from ECR.
+
+parameterDefinitions:
+- name: NukeScript
+  type: PATH
+  objectType: FILE
+  dataFlow: IN
+  default: project/comp.nk
+  description: The Nuke script to render.
+- name: ProjectDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: project
+  description: >
+    Directory with the script's textures and other inputs. Attached as a
+    whole, so the paths saved in the script resolve through path mapping.
+- name: OutputDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: OUT
+  default: output
+  description: Every Write node writes here, keeping its file name.
+- name: ScriptsDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: scripts
+- name: Frames
+  type: STRING
+  default: "1-2"
+- name: SkipRender
+  type: STRING
+  default: "0"
+  allowedValues: ["0", "1"]
+  description: >
+    1 runs only the license-free path mapping check and skips Nuke, for a
+    local test without a license server.
+- name: NukeImage
+  type: STRING
+  default: 123456789012.dkr.ecr.us-west-2.amazonaws.com/legacy-dcc/nuke12:12.2v9
+  description: Image with Nuke 12.2v9.
+
+steps:
+- name: Render
+  parameterSpace:
+    taskParameterDefinitions:
+    - name: Frame
+      type: INT
+      range: "{{Param.Frames}}"
+  stepEnvironments:
+  - name: NukeContainer
+    script:
+      actions:
+        onEnter:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", start, "{{Param.NukeImage}}",
+                 nuke12, "{{Session.WorkingDirectory}}",
+                 "{{Param.OutputDir}}", "{{Param.ProjectDir}}", "{{Param.ScriptsDir}}"]
+          timeout: 1800
+        onExit:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", stop, nuke12, "{{Session.WorkingDirectory}}"]
+  script:
+    actions:
+      onRun:
+        command: bash
+        args: ["{{Task.File.Run}}"]
+        cancelation:
+          mode: NOTIFY_THEN_TERMINATE
+    embeddedFiles:
+    - name: Run
+      type: TEXT
+      data: |
+        set -euo pipefail
+        SCRIPTS={{ repr_sh(Param.ScriptsDir) }}
+        RULES=""
+        if [[ -n {{ repr_sh(Session.PathMappingRulesFile) }} && -f {{ repr_sh(Session.PathMappingRulesFile) }} ]]; then
+            RULES={{ repr_sh(Session.WorkingDirectory) }}/path_mapping_rules.json
+            cp {{ repr_sh(Session.PathMappingRulesFile) }} "$RULES"
+        fi
+
+        # License-free: list the script's file knobs, mapped, and fail on a missing input.
+        # `python` is Nuke 12's own Python 2.7 (first on the image's PATH), the
+        # interpreter the filename filter runs in.
+        docker exec "$CONTAINER" python "$SCRIPTS/apply_path_mapping.py" check "$RULES" {{ repr_sh(Param.NukeScript) }}
+        if [[ {{ Param.SkipRender }} == 1 ]]; then
+            echo "SkipRender=1: not starting Nuke"
+            exit 0
+        fi
+
+        # License server variables set on the worker (usage-based licensing on
+        # service-managed fleets) are forwarded into the container.
+        env_args=()
+        for v in foundry_LICENSE RLM_LICENSE; do
+            if [[ -n "${!v:-}" ]]; then env_args+=(-e "$v=${!v}"); echo "forwarding $v=${!v}"; fi
+        done
+
+        set -x
+        docker exec ${env_args[@]+"${env_args[@]}"} \
+            -e NUKE_PATH="$SCRIPTS/nuke_startup" \
+            -e PATH_MAPPING_RULES="$RULES" \
+            -e RENDER_SCRIPT={{ repr_sh(Param.NukeScript) }} \
+            -e RENDER_FRAME={{ Task.Param.Frame }} \
+            -e RENDER_OUTPUT_DIR={{ repr_sh(Param.OutputDir) }} \
+            "$CONTAINER" \
+            Nuke12.2 -t "$SCRIPTS/nuke_render.py"
+        ls -l {{ repr_sh(Param.OutputDir) }}
