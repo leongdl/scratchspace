@@ -1,0 +1,6 @@
+Plugin=Cinema4DBatch
+Name=Cinema 4D 2024 sphere (Deadline 10 Cinema4DBatch)
+Frames=0-1
+ChunkSize=1
+OutputDirectory0=OUTPUT_DIR
+OutputFilename0=cinema4d2024_standard_####.png

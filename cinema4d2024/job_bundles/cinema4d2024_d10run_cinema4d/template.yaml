@@ -1,0 +1,148 @@
+specificationVersion: jobtemplate-2023-09
+extensions: [EXPR]
+name: Cinema 4D 2024 Deadline 10 Cinema4D (d10run)
+description: |
+  Runs a Deadline 10 Cinema 4D job (the non-batch Cinema4D plugin) unchanged:
+  the Deadline 10 job info and plugin info files, run per frame by d10run
+  (the Deadline 10 plugin runtime) inside the cinema4d2024-d10run image. The
+  stock plugin starts `Commandline -render <scene> -frame F F -oimage ...`
+  for each task, as on a Deadline 10 Worker.
+
+  The plugin info file holds placeholders (SCENE_FILE, OUTPUT_DIR) that the
+  task fills with the job's SceneFile and OutputDir parameters, which
+  Deadline Cloud has already mapped to the worker. The plugin maps the scene
+  and output paths through d10run's --pathmap rules, but not the paths saved
+  INSIDE the scene (the texture). With MapSceneAssets=1 (the default) and
+  path mapping rules, the task first runs the raw sample's
+  apply_path_mapping.py in c4dpy, which saves a copy of the scene with its
+  asset paths mapped, and hands that copy to the plugin as SceneFile.
+
+  Needs a queue whose environment provides DOCKER_HOST and whose role can
+  pull the image from ECR. Cinema 4D checks out its license from the RLM
+  server in g_licenseServerRLM, which the task forwards from the worker into
+  the container.
+
+parameterDefinitions:
+- name: SceneFile
+  type: PATH
+  objectType: FILE
+  dataFlow: IN
+  default: project/scene.c4d
+- name: ProjectDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: project
+- name: OutputDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: OUT
+  default: output
+  description: The plugin info's FilePath names this folder.
+- name: D10Dir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: d10
+  description: Folder with the Deadline 10 job_info.job and plugin_info.job.
+- name: ScriptsDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: scripts
+  description: Holds container.sh and apply_path_mapping.py.
+- name: Frames
+  type: STRING
+  default: "0-1"
+- name: MapSceneAssets
+  type: STRING
+  default: "1"
+  allowedValues: ["0", "1"]
+  description: >
+    1 maps the asset paths saved inside the scene with c4dpy before the plugin
+    runs, when the session has path mapping rules. 0 leaves the scene as it
+    is, so only the plugin's own mapping (scene and output paths) applies.
+- name: Image
+  type: STRING
+  default: 123456789012.dkr.ecr.us-west-2.amazonaws.com/legacy-dcc/cinema4d2024-d10run:2024.5.1
+
+steps:
+- name: Cinema4D
+  parameterSpace:
+    taskParameterDefinitions:
+    - name: Frame
+      type: INT
+      range: "{{Param.Frames}}"
+  stepEnvironments:
+  - name: D10RunContainer
+    script:
+      actions:
+        onEnter:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", start, "{{Param.Image}}", d10run,
+                 "{{Session.WorkingDirectory}}", "{{Param.OutputDir}}", "{{Param.ProjectDir}}",
+                 "{{Param.D10Dir}}", "{{Param.ScriptsDir}}"]
+          timeout: 1800
+        onExit:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", stop, d10run, "{{Session.WorkingDirectory}}"]
+  script:
+    actions:
+      onRun:
+        command: bash
+        args: ["{{Task.File.Run}}"]
+        cancelation:
+          mode: NOTIFY_THEN_TERMINATE
+    embeddedFiles:
+    - name: Run
+      type: TEXT
+      data: |
+        set -euo pipefail
+        SESSION_DIR={{ repr_sh(Session.WorkingDirectory) }}
+        SCRIPTS={{ repr_sh(Param.ScriptsDir) }}
+        WORK="$SESSION_DIR/d10"
+        OUT={{ repr_sh(Param.OutputDir) }}
+        SCENE={{ repr_sh(Param.SceneFile) }}
+        mkdir -p "$WORK" "$OUT"
+
+        pathmap=()
+        RULES=""
+        if [[ -n {{ repr_sh(Session.PathMappingRulesFile) }} && -f {{ repr_sh(Session.PathMappingRulesFile) }} ]]; then
+            RULES="$WORK/path_mapping_rules.json"
+            cp {{ repr_sh(Session.PathMappingRulesFile) }} "$RULES"
+            pathmap=(--pathmap "$RULES")
+        fi
+
+        env_args=()
+        for v in g_licenseServerRLM; do
+            if [[ -n "${!v:-}" ]]; then env_args+=(-e "$v=${!v}"); echo "forwarding $v=${!v}"; fi
+        done
+        x() { docker exec ${env_args[@]+"${env_args[@]}"} "$CONTAINER" "$@" < /dev/null; }
+        filt() { grep --line-buffered -v -E '^  .*\.(xso64|xdl64) with module' || true; }
+
+        # The stock plugin maps SceneFile and FilePath, not the paths inside the
+        # scene. c4dpy maps those and saves a copy for the plugin to render.
+        HAS_RULES=$(docker exec "$CONTAINER" /usr/libexec/platform-python "$SCRIPTS/apply_path_mapping.py" count "$RULES")
+        if [[ {{ Param.MapSceneAssets }} == 1 && $HAS_RULES != 0 ]]; then
+            MAPPED="$WORK/mapped/$(basename "$SCENE")"
+            x timeout 900 c4dpy "$SCRIPTS/apply_path_mapping.py" rewrite "$RULES" "$SCENE" "$MAPPED" 2>&1 | filt
+            [[ -f $MAPPED.ok && -s $MAPPED ]] || { echo "[render] path mapping failed: no $MAPPED.ok"; exit 1; }
+            SCENE=$MAPPED
+        fi
+
+        # Fill the placeholders with this worker's paths.
+        for f in job_info.job plugin_info.job; do
+            sed -e "s#SCENE_FILE#$SCENE#" -e "s#OUTPUT_DIR#$OUT#" {{ repr_sh(Param.D10Dir) }}/$f > "$WORK/$f"
+        done
+        cat "$WORK/plugin_info.job"
+
+        set -x
+        x timeout 1800 d10run "$WORK/job_info.job" "$WORK/plugin_info.job" \
+            --plugindir /opt/deadline10/plugins \
+            --overrideframes {{ Task.Param.Frame }} \
+            ${pathmap[@]+"${pathmap[@]}"} 2>&1 | filt
+        set +x
+        img=$(printf '%s/cinema4d2024_standard_%04d.png' "$OUT" {{ Task.Param.Frame }})
+        ls -l "$OUT"
+        [[ -s $img ]] || { echo "[render] no image $img"; exit 1; }
+        echo "[render] wrote $img"

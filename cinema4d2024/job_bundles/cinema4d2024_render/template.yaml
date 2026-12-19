@@ -1,0 +1,152 @@
+specificationVersion: jobtemplate-2023-09
+extensions: [EXPR]
+name: Cinema 4D 2024 render
+description: |
+  Renders a Cinema 4D 2024 scene, one frame per task, with Commandline
+  (Cinema 4D's headless renderer) in the Cinema 4D 2024.5.1 image, using the
+  renderer saved in the scene (Standard in the sample). Commandline and c4dpy
+  check out their licenses from the RLM server in g_licenseServerRLM, which
+  the worker sets for Deadline Cloud usage-based licensing.
+
+  Paths saved in the scene (the texture) point at the submitting machine.
+  Commandline can't rewrite them, so when the session has path mapping rules
+  c4dpy runs scripts/apply_path_mapping.py first: it loads the scene, maps
+  every asset path, prints each one with whether the file exists, fails the
+  task on a missing input, and saves the mapped copy that Commandline then
+  renders. Before that, the same module lists the absolute texture paths
+  saved in the .c4d with their mapped paths, without Cinema 4D or a license.
+
+  Needs a queue whose environment provides DOCKER_HOST (for example a rootless
+  Docker daemon) and whose role can pull the image from ECR.
+
+parameterDefinitions:
+- name: SceneFile
+  type: PATH
+  objectType: FILE
+  dataFlow: IN
+  default: project/scene.c4d
+  description: The Cinema 4D scene to render.
+- name: ProjectDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: project
+  description: >
+    Directory with the scene's textures and other inputs. Attached as a
+    whole, so the paths saved in the scene resolve through path mapping.
+- name: OutputDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: OUT
+  default: output
+  description: Commandline writes OutputPrefix<frame>.png here (-oimage).
+- name: OutputPrefix
+  type: STRING
+  default: cinema4d2024_standard_
+- name: ScriptsDir
+  type: PATH
+  objectType: DIRECTORY
+  dataFlow: IN
+  default: scripts
+- name: Frames
+  type: STRING
+  default: "0-1"
+- name: SkipRender
+  type: STRING
+  default: "0"
+  allowedValues: ["0", "1"]
+  description: >
+    1 runs only the license-free path mapping check and skips c4dpy and
+    Commandline, for a local test without a license server.
+- name: Cinema4DImage
+  type: STRING
+  default: 123456789012.dkr.ecr.us-west-2.amazonaws.com/legacy-dcc/cinema4d2024:2024.5.1
+  description: Image with Cinema 4D 2024.5.1.
+
+steps:
+- name: Render
+  parameterSpace:
+    taskParameterDefinitions:
+    - name: Frame
+      type: INT
+      range: "{{Param.Frames}}"
+  stepEnvironments:
+  - name: Cinema4DContainer
+    script:
+      actions:
+        onEnter:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", start, "{{Param.Cinema4DImage}}",
+                 c4d24, "{{Session.WorkingDirectory}}",
+                 "{{Param.OutputDir}}", "{{Param.ProjectDir}}", "{{Param.ScriptsDir}}"]
+          timeout: 1800
+        onExit:
+          command: bash
+          args: ["{{Param.ScriptsDir}}/container.sh", stop, c4d24, "{{Session.WorkingDirectory}}"]
+  script:
+    actions:
+      onRun:
+        command: bash
+        args: ["{{Task.File.Run}}"]
+        cancelation:
+          mode: NOTIFY_THEN_TERMINATE
+    embeddedFiles:
+    - name: Run
+      type: TEXT
+      data: |
+        set -euo pipefail
+        SCRIPTS={{ repr_sh(Param.ScriptsDir) }}
+        SCENE={{ repr_sh(Param.SceneFile) }}
+        SESSION_DIR={{ repr_sh(Session.WorkingDirectory) }}
+        # Rocky Linux's own Python 3.6 runs the license-free steps.
+        PY=/usr/libexec/platform-python
+        RULES=""
+        if [[ -n {{ repr_sh(Session.PathMappingRulesFile) }} && -f {{ repr_sh(Session.PathMappingRulesFile) }} ]]; then
+            RULES="$SESSION_DIR/path_mapping_rules.json"
+            cp {{ repr_sh(Session.PathMappingRulesFile) }} "$RULES"
+        fi
+        # License-free: list the scene's saved texture paths, mapped, and fail on a missing input.
+        docker exec "$CONTAINER" "$PY" "$SCRIPTS/apply_path_mapping.py" check "$RULES" "$SCENE"
+        HAS_RULES=$(docker exec "$CONTAINER" "$PY" "$SCRIPTS/apply_path_mapping.py" count "$RULES")
+        if [[ {{ Param.SkipRender }} == 1 ]]; then
+            echo "SkipRender=1: not starting c4dpy or Commandline"
+            exit 0
+        fi
+
+        # License server variables set on the worker (usage-based licensing on
+        # service-managed fleets) are forwarded into the container.
+        env_args=()
+        for v in g_licenseServerRLM; do
+            if [[ -n "${!v:-}" ]]; then env_args+=(-e "$v=${!v}"); echo "forwarding $v=${!v}"; fi
+        done
+        x() { docker exec ${env_args[@]+"${env_args[@]}"} "$CONTAINER" "$@" < /dev/null; }
+        # Commandline lists every module it loads; keep the log to what matters.
+        # Without a license, Commandline and c4dpy wait at an interactive license
+        # prompt (stdin is /dev/null), so each runs under timeout.
+        filt() { grep --line-buffered -v -E '^  .*\.(xso64|xdl64) with module' || true; }
+
+        RENDER_SCENE=$SCENE
+        if [[ $HAS_RULES != 0 ]]; then
+            # c4dpy maps the scene's asset paths and saves a copy for Commandline.
+            RENDER_SCENE="$SESSION_DIR/mapped/$(basename "$SCENE")"
+            x timeout 900 c4dpy "$SCRIPTS/apply_path_mapping.py" rewrite "$RULES" "$SCENE" "$RENDER_SCENE" 2>&1 | filt
+            # c4dpy's exit status is not the script's; the script writes .ok on success.
+            [[ -f $RENDER_SCENE.ok && -s $RENDER_SCENE ]] \
+                || { echo "[render] path mapping failed: no $RENDER_SCENE.ok"; exit 1; }
+        fi
+
+        F={{ Task.Param.Frame }}
+        OUT={{ repr_sh(Param.OutputDir) }}
+        set -x
+        x timeout 1800 Commandline \
+            -render "$RENDER_SCENE" -frame "$F" "$F" \
+            -oimage "$OUT/"{{ repr_sh(Param.OutputPrefix) }} 2>&1 | filt | tee "$SESSION_DIR/commandline-$F.log"
+        set +x
+        # Commandline exits 0 on most failures; the log and the image decide.
+        if grep -q -E 'Error running authentication|License Check error|Invalid License|Error rendering|Asset missing|Rendering failed' \
+                "$SESSION_DIR/commandline-$F.log"; then
+            echo "[render] Commandline reported an error"; exit 1
+        fi
+        img=$(printf '%s%04d.png' "$OUT/"{{ repr_sh(Param.OutputPrefix) }} "$F")
+        [[ -s $img ]] || { echo "[render] no image $img"; ls -l "$OUT"; exit 1; }
+        echo "[render] wrote $img"

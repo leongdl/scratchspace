@@ -1,0 +1,47 @@
+# syntax=docker/dockerfile:1
+# The Cinema 4D 2024.5.1 image plus d10run, the Deadline 10 plugin runtime,
+# and the Deadline 10 Cinema4D and Cinema4DBatch plugins, so Deadline 10
+# Cinema 4D jobs (job info and plugin info files) run on Deadline Cloud
+# unchanged.
+#
+# Build with:
+#   docker build -f Dockerfile.d10run \
+#       --build-context d10run=DIR_WITH_d10run \
+#       --build-context d10plugins=DEADLINE_REPOSITORY/plugins \
+#       -t cinema4d2024-d10run:2024.5.1 .
+# d10run is the linux-64 binary (BealineD10Runtime scripts/build.sh writes it
+# to build/bin/d10run). The plugins folder is a Deadline 10.4.3.4 Repository's.
+
+ARG BASE_IMAGE=cinema4d2024:2024.5.1
+FROM ${BASE_IMAGE}
+
+# deadlinecommand is d10run under another name. Cinema4DBatch's
+# DeadlineConnect.pyp, running inside Cinema 4D, maps the scene's file
+# parameters with `deadlinecommand -CheckPathMappingInFile` from PATH.
+COPY --from=d10run --chmod=0755 d10run /opt/d10run/bin/d10run
+RUN ln -s d10run /opt/d10run/bin/deadlinecommand
+
+# The two Cinema 4D plugins this image runs, without their unit tests:
+# Cinema4D (Commandline -render once per task, the sample) and Cinema4DBatch
+# (Commandline kept running with DeadlineConnect.pyp; hangs in the render,
+# see the README). d10run --fix-plugins applies d10run's Python 3.11+ edits
+# to the Deadline 10 plugin code.
+#
+# The plugins' C4D_2024_RenderExecutable default names only Windows and macOS
+# paths, so a plugin configuration file (.dlinit, what Deadline 10's
+# Configure Plugins writes) names Commandline for each. SetLinuxEnvironment
+# stays on: it puts bin/../lib64 first and keeps this image's LD_LIBRARY_PATH
+# and PYTHONPATH after its R2x-era entries, which point at nothing here.
+COPY --from=d10plugins --exclude=tests Cinema4D /opt/deadline10/plugins/Cinema4D
+COPY --from=d10plugins --exclude=tests Cinema4DBatch /opt/deadline10/plugins/Cinema4DBatch
+RUN /opt/d10run/bin/d10run --fix-plugins /opt/deadline10/plugins \
+    && for p in Cinema4D Cinema4DBatch; do \
+           printf 'C4D_2024_RenderExecutable=%s\n' /opt/maxon/cinema4dr2024.501/bin/Commandline \
+               > /opt/deadline10/plugins/$p/$p.dlinit; \
+       done \
+    && chmod -R a+rX /opt/deadline10
+
+ENV PATH=/opt/d10run/bin:${PATH} \
+    D10RUN_PLUGINDIR=/opt/deadline10/plugins
+
+RUN d10run --python-check 'import sys; print("d10run python", sys.version.split()[0])'
