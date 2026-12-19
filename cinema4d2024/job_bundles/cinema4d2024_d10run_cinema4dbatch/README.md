@@ -46,7 +46,7 @@ STDOUT: Running Script: /tmp/d10run-7/thread0_temp/c4d_Batch_Script.py
 Then nothing: the script the plugin generates starts `RenderDocument` in a
 `C4DThread` and waits for it, and the render never starts. Commandline's
 threads sit in `futex` waits, with no render threads. Two jobs were left
-for 7 and 13 minutes and canceled; the same frame renders in 1.2 s through
+for 7 and 13 minutes (the 13-minute one on an earlier image and bundle) and canceled; the same frame renders in 1.2 s through
 Commandline `-render`.
 
 ## Why
