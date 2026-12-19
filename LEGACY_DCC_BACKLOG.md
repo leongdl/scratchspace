@@ -31,7 +31,7 @@ checked 2026-12-18: Maya 2024-2027, Nuke 15-17, Houdini 19.5-22.0, Cinema 4D
 | 7 | houdini18 | `houdini-18.5.*-linux_x86_64_gcc6.3.tar.gz` | `aswf/ci-base:2020` | Houdini | done: Commercial license via `SESI_LMHOST` (22.0 keys serve 18.5, Python 2.7 build); Mantra and Karma; Deadline 10 Houdini job, licensed |
 | 8 | cinema4d2024 | `Cinema4D_2024_*_Linux.sh` | Rocky Linux 9 | Cinema4DBatch | done: `g_licenseServerRLM` serves `cinema4d-release~commandline` 2024.501; Deadline 10 Cinema4D job with a c4dpy mapping step; Cinema4DBatch hangs (documented) |
 | 9 | cinema4d2023 | `Cinema4D_2023_*_Linux.sh` | Rocky Linux 9 | Cinema4DBatch | done: `cinema4d-release~commandline` 2023.103 via `RLM_LICENSE`, with a retry wrapper (most checkouts fail); Deadline 10 Cinema4D job with a c4dpy mapping step; Cinema4DBatch fails with ENOMEM on fork (documented) |
-| 10 | cinema4dR25 | `Cinema4D_R25_*_Linux.sh` | Rocky Linux 8 | Cinema4DBatch | |
+| 10 | cinema4dR25 | `Cinema4D_R25_*_Linux.sh` | Rocky Linux 8 | Cinema4DBatch | blocked: the SMF license endpoint offers no R25 license (0 of 58 starts, `No available licenses to choose.`); built and pushed to ECR, samples not published until an R25 license source is available |
 
 ## Licensing
 
