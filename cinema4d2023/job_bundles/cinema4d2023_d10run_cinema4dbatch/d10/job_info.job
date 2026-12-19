@@ -1,0 +1,6 @@
+Plugin=Cinema4DBatch
+Name=Cinema 4D 2023 sphere (Deadline 10 Cinema4DBatch)
+Frames=0-1
+ChunkSize=1
+OutputDirectory0=OUTPUT_DIR
+OutputFilename0=cinema4d2023_standard_####.png

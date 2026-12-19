@@ -1,0 +1,14 @@
+SceneFile=SCENE_FILE
+Version=2023
+Build=None
+Threads=0
+Width=0
+Height=0
+LocalRendering=False
+Take=Main
+RegionRendering=False
+HasTexturePaths=True
+NoOpenGL=False
+Renderer=standard
+FilePath=OUTPUT_DIR/
+FilePrefix=cinema4d2023_standard_
